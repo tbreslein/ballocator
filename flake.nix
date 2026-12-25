@@ -1,5 +1,5 @@
 {
-  description = "Tyxt — an Emacs-inspired code editor for agentic engineering";
+  description = "Ballocator — bump allocators for Blood";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -163,7 +163,7 @@
             };
 
             shellHook = ''
-              echo "Tyxt dev shell — $(blood --version | head -n 1)"
+              echo "Ballocator dev shell — $(blood --version | head -n 1)"
             '';
           };
         }

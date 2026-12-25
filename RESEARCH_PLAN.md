@@ -96,3 +96,7 @@ pre-research hypothesis: Phobos has no standard `ArenaAllocator`, `ScratchAlloca
 or `RegionAllocator`; its closest pieces are `Region`, `BorrowedRegion`,
 `InSituRegion`, `AllocatorList`, `ScopedAllocator`, and the compiler-internal
 `dmd.root.region.Region` checkpoint API.
+
+The agreed API/design decisions are in [`DESIGN.md`](DESIGN.md), with Blood
+toolchain/upstream gaps in [`BLOOD_SHORTCOMINGS.md`](BLOOD_SHORTCOMINGS.md).
+Reference implementation orchestration is in [`HANDOFF.md`](HANDOFF.md).
