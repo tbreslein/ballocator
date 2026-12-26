@@ -1,0 +1,1607 @@
+namespace ballocator;
+
+@derive(Copy, Eq, Show)
+priv struct CallbackErr {
+    tag: u64,
+}
+
+@derive(Copy)
+priv struct ProviderState {
+    priv alloc_calls: u64,
+    priv dealloc_calls: u64,
+    priv total_dealloc_bytes: u64,
+    priv last_alloc_bytes: u64,
+    priv last_alloc_align: u64,
+    priv fail_at_call: u64,
+    priv align_limit: u64,
+    priv return_extra: u64,
+    priv violate_mode: u64,
+}
+
+priv fn ProviderState.fresh() -> ProviderState {
+    ProviderState {
+        alloc_calls: 0u64,
+        dealloc_calls: 0u64,
+        total_dealloc_bytes: 0u64,
+        last_alloc_bytes: 0u64,
+        last_alloc_align: 0u64,
+        fail_at_call: 0u64,
+        align_limit: 0u64,
+        return_extra: 0u64,
+        violate_mode: 0u64,
+    }
+}
+
+@derive(Copy)
+priv struct AllocDecision {
+    priv call_no: u64,
+    priv fail_at: u64,
+    priv align_limit: u64,
+    priv return_extra: u64,
+    priv violate_mode: u64,
+}
+
+priv struct TestProvider {
+    priv state: view std.sync.Shared<std.sync.Mutex<ProviderState>>,
+}
+
+priv fn new_shared_state() -> std.sync.Shared<std.sync.Mutex<ProviderState>> {
+    std.sync.Shared.new_mutex<ProviderState>(ProviderState.fresh())
+}
+
+priv fn state_snapshot(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> ProviderState {
+    std.sync.Shared.with_mutex(sh, |s| -> ProviderState {
+        ProviderState {
+            alloc_calls: s.alloc_calls,
+            dealloc_calls: s.dealloc_calls,
+            total_dealloc_bytes: s.total_dealloc_bytes,
+            last_alloc_bytes: s.last_alloc_bytes,
+            last_alloc_align: s.last_alloc_align,
+            fail_at_call: s.fail_at_call,
+            align_limit: s.align_limit,
+            return_extra: s.return_extra,
+            violate_mode: s.violate_mode,
+        }
+    })
+}
+
+priv fn set_fail_at(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>, at: u64) {
+    std.sync.Shared.with_mutex(sh, |mut s| -> () { s.fail_at_call = at })
+}
+
+priv fn set_align_limit(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>, limit: u64) {
+    std.sync.Shared.with_mutex(sh, |mut s| -> () { s.align_limit = limit })
+}
+
+priv fn set_return_extra(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>, extra: u64) {
+    std.sync.Shared.with_mutex(sh, |mut s| -> () { s.return_extra = extra })
+}
+
+priv fn set_violation(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>, mode: u64) {
+    std.sync.Shared.with_mutex(sh, |mut s| -> () { s.violate_mode = mode })
+}
+
+priv fn state_alloc_calls(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> u64 {
+    let s = state_snapshot(sh)
+    s.alloc_calls
+}
+priv fn state_dealloc_calls(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> u64 {
+    let s = state_snapshot(sh)
+    s.dealloc_calls
+}
+priv fn state_total_dealloc_bytes(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> u64 {
+    let s = state_snapshot(sh)
+    s.total_dealloc_bytes
+}
+priv fn state_last_alloc_bytes(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> u64 {
+    let s = state_snapshot(sh)
+    s.last_alloc_bytes
+}
+priv fn state_last_alloc_align(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>) -> u64 {
+    let s = state_snapshot(sh)
+    s.last_alloc_align
+}
+
+priv struct TestStorage {
+    priv bytes: std.bytes.Bytes,
+    priv declared_len: u64,
+    priv declared_align: u64,
+}
+
+priv fn TestStorage.make(len: u64, declared_align: u64) -> TestStorage {
+    TestStorage { bytes: std.bytes.Bytes.zeroed(len), declared_len: len, declared_align: declared_align }
+}
+
+priv fn TestStorage.make_declared(actual_len: u64, declared_len: u64, declared_align: u64) -> TestStorage {
+    TestStorage { bytes: std.bytes.Bytes.zeroed(actual_len), declared_len: declared_len, declared_align: declared_align }
+}
+
+impl Storage for TestStorage {
+    fn len(s: TestStorage) -> u64 { s.declared_len }
+    fn base_align(s: TestStorage) -> u64 { s.declared_align }
+    fn view_of(s: TestStorage) -> [u8] { std.bytes.Bytes.view_of(s.bytes) }
+    fn view_of_mut(mut s: TestStorage) -> [u8] {
+        let n: u64 = std.bytes.Bytes.len(s.bytes)
+        std.bytes.Bytes.slice_mut(mut s.bytes, 0u64, n)
+    }
+    fn with_view_mut(mut s: TestStorage, f: |mut [u8]| -> ()) {
+        Storage.with_view_mut(mut s.bytes, f)
+    }
+}
+
+impl Backing<TestStorage> for TestProvider {
+    fn alloc(mut b: TestProvider, bytes: u64, align: u64) -> TestStorage fails { Error } {
+        let decision = std.sync.Shared.with_mutex(b.state, |mut s| -> AllocDecision {
+            s.alloc_calls = s.alloc_calls + 1u64
+            s.last_alloc_bytes = bytes
+            s.last_alloc_align = align
+            AllocDecision {
+                call_no: s.alloc_calls,
+                fail_at: s.fail_at_call,
+                align_limit: s.align_limit,
+                return_extra: s.return_extra,
+                violate_mode: s.violate_mode,
+            }
+        })
+        if decision.fail_at != 0u64 && decision.call_no == decision.fail_at {
+            fail Error.OutOfMemory
+        }
+        if decision.align_limit != 0u64 && align > decision.align_limit {
+            fail Error.UnsupportedAlignment
+        }
+        let requested_len: u64 = bytes + decision.return_extra
+        let declared_align: u64 = if align > 16u64 { align } else { 16u64 }
+        if decision.violate_mode == 1u64 {
+            let short_len: u64 = if requested_len > 0u64 { requested_len - 1u64 } else { 0u64 }
+            return TestStorage.make(short_len, declared_align)
+        }
+        if decision.violate_mode == 2u64 {
+            let bad_align: u64 = if declared_align > 16u64 { 16u64 } else { 1u64 }
+            return TestStorage.make(requested_len, bad_align)
+        }
+        if decision.violate_mode == 3u64 {
+            return TestStorage.make(requested_len, 3u64)
+        }
+        if decision.violate_mode == 4u64 {
+            return TestStorage.make_declared(requested_len, std.u64.MAX - 8u64, declared_align)
+        }
+        TestStorage.make(requested_len, declared_align)
+    }
+    fn dealloc(mut b: TestProvider, move segment: TestStorage) {
+        let n: u64 = Storage.len(segment)
+        std.sync.Shared.with_mutex(b.state, |mut s| -> () {
+            s.dealloc_calls = s.dealloc_calls + 1u64
+            s.total_dealloc_bytes = std.u64.wrapping_add(s.total_dealloc_bytes, n)
+        })
+    }
+}
+
+priv fn provider_with(sh: std.sync.Shared<std.sync.Mutex<ProviderState>>, page: u64) -> GrowableArena<TestProvider, TestStorage> {
+    GrowableArena.with_provider_page<TestProvider, TestStorage>(TestProvider { state: sh }, page)
+}
+
+priv fn must_block(r: Result<Block, Error>) -> Block {
+    match r {
+        .Ok(b) => b,
+        .Err(_e) => {
+            assert false
+            Block { offset: 0u64, len: 0u64 }
+        },
+    }
+}
+
+test "growable construction is lazy and zero-size allocates validate alignment only" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    assert GrowableArena.segments(a) == 0u64
+    assert GrowableArena.capacity(a) == 0u64
+    assert GrowableArena.used(a) == 0u64
+    assert state_alloc_calls(sh) == 0u64 && state_dealloc_calls(sh) == 0u64
+
+    let aligns: [u64; 8] = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64, 64u64, 1u64 << 63u64]
+    for i in 0..aligns.len() {
+        let z = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 0u64, aligns[i])? })
+        assert Block.is_empty(z) && Block.len(z) == 0u64
+        assert GrowableArena.segments(a) == 0u64
+        assert GrowableArena.capacity(a) == 0u64 && GrowableArena.used(a) == 0u64
+        assert GrowableArena.bytes(a, z).len() == 0u64
+        let zero_res: u64 = GrowableArena.with_bytes_mut<TestProvider, TestStorage, u64, CallbackErr>(mut a, z, |mut v| -> u64 {
+            assert v.len() == 0u64
+            7u64
+        })
+        assert zero_res == 7u64
+    }
+    assert state_alloc_calls(sh) == 0u64 && state_dealloc_calls(sh) == 0u64
+
+    let bad: [u64; 6] = [0u64, 3u64, 5u64, 6u64, 7u64, std.u64.MAX]
+    for i in 0..bad.len() {
+        assert_alloc_error(mut a, 0u64, bad[i], Error.InvalidAlignment)
+        assert_alloc_error(mut a, 1u64, bad[i], Error.InvalidAlignment)
+    }
+    assert GrowableArena.segments(a) == 0u64 && state_alloc_calls(sh) == 0u64
+
+    let one = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 5u64, 8u64)? })
+    assert Block.len(one) == 5u64 && !Block.is_empty(one)
+    assert GrowableArena.segments(a) == 1u64
+    assert GrowableArena.capacity(a) == 64u64 && GrowableArena.used(a) == 5u64
+    assert state_alloc_calls(sh) == 1u64 && state_last_alloc_bytes(sh) == 64u64
+    assert state_last_alloc_align(sh) == 8u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 1u64 && state_total_dealloc_bytes(sh) == 64u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable page zero precondition traps" {
+    let sh = new_shared_state()
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            let a = provider_with(sh, 0u64)
+            GrowableArena.free<TestProvider, TestStorage>(move a)
+        })
+    }
+    assert state_alloc_calls(sh) == 0u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable exact 1.5x sequence and oversized stepping" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b0.offset == 0u64 && GrowableArena.segments(a) == 1u64
+    assert state_last_alloc_bytes(sh) == 64u64
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 63u64, 1u64)? })
+    assert b1.offset == 1u64 && GrowableArena.used(a) == 64u64 && GrowableArena.segments(a) == 1u64
+    let b2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b2.offset == 64u64 && state_last_alloc_bytes(sh) == 96u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 160u64 && GrowableArena.used(a) == 65u64
+    let b3 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 95u64, 1u64)? })
+    assert b3.offset == 65u64 && GrowableArena.used(a) == 160u64 && GrowableArena.segments(a) == 2u64
+    let b4 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b4.offset == 160u64 && state_last_alloc_bytes(sh) == 144u64
+    assert GrowableArena.segments(a) == 3u64 && GrowableArena.capacity(a) == 304u64 && GrowableArena.used(a) == 161u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 3u64 && state_total_dealloc_bytes(sh) == 304u64
+    std.sync.Shared.release_mutex(move sh)
+
+    let sh2 = new_shared_state()
+    let a2 = provider_with(sh2, 64u64)
+    let over = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 200u64, 1u64)? })
+    assert over.offset == 0u64 && state_alloc_calls(sh2) == 1u64
+    assert state_last_alloc_bytes(sh2) == 216u64
+    assert GrowableArena.capacity(a2) == 216u64 && GrowableArena.used(a2) == 200u64
+    GrowableArena.free<TestProvider, TestStorage>(move a2)
+    std.sync.Shared.release_mutex(move sh2)
+
+    let sh3 = new_shared_state()
+    let a3 = provider_with(sh3, 64u64)
+    let big = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a3, 1000u64, 1u64)? })
+    assert big.offset == 0u64 && state_last_alloc_bytes(sh3) == 1094u64
+    assert GrowableArena.capacity(a3) == 1094u64 && GrowableArena.used(a3) == 1000u64
+    GrowableArena.free<TestProvider, TestStorage>(move a3)
+    std.sync.Shared.release_mutex(move sh3)
+}
+
+test "growable provider returning more than target becomes growth base" {
+    let sh = new_shared_state()
+    set_return_extra(sh, 36u64)
+    let a = provider_with(sh, 64u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b0.offset == 0u64 && state_last_alloc_bytes(sh) == 64u64
+    assert GrowableArena.capacity(a) == 100u64 && GrowableArena.used(a) == 1u64
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 99u64, 1u64)? })
+    assert b1.offset == 1u64 && GrowableArena.segments(a) == 1u64 && GrowableArena.used(a) == 100u64
+    set_return_extra(sh, 0u64)
+    let b2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b2.offset == 100u64 && state_last_alloc_bytes(sh) == 150u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 250u64 && GrowableArena.used(a) == 101u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 2u64 && state_total_dealloc_bytes(sh) == 250u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable provider failure at each growth leaves state unchanged and has no retry" {
+    let sh = new_shared_state()
+    set_fail_at(sh, 1u64)
+    let a = provider_with(sh, 64u64)
+    assert_alloc_error(mut a, 4u64, 1u64, Error.OutOfMemory)
+    assert state_alloc_calls(sh) == 1u64 && state_dealloc_calls(sh) == 0u64
+    assert GrowableArena.segments(a) == 0u64 && GrowableArena.capacity(a) == 0u64 && GrowableArena.used(a) == 0u64
+    set_fail_at(sh, 0u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    assert b0.offset == 0u64 && GrowableArena.segments(a) == 1u64 && state_alloc_calls(sh) == 2u64
+
+    let before_calls = state_alloc_calls(sh)
+    set_fail_at(sh, before_calls + 1u64)
+    assert_alloc_error(mut a, 64u64, 1u64, Error.OutOfMemory)
+    assert state_alloc_calls(sh) == before_calls + 1u64 && state_dealloc_calls(sh) == 0u64
+    assert GrowableArena.segments(a) == 1u64 && GrowableArena.capacity(a) == 64u64 && GrowableArena.used(a) == 4u64
+    let b0v = GrowableArena.bytes(a, b0)
+    assert b0v.len() == 4u64
+
+    set_fail_at(sh, 0u64)
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 64u64, 1u64)? })
+    assert b1.offset == 64u64 && state_last_alloc_bytes(sh) == 96u64
+
+    let before_third = state_alloc_calls(sh)
+    set_fail_at(sh, before_third + 1u64)
+    assert_alloc_error(mut a, 100u64, 1u64, Error.OutOfMemory)
+    assert state_alloc_calls(sh) == before_third + 1u64 && state_dealloc_calls(sh) == 0u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 160u64
+    assert GrowableArena.used(a) == 68u64
+    set_fail_at(sh, 0u64)
+    let b2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 100u64, 1u64)? })
+    assert GrowableArena.segments(a) == 3u64 && b2.offset == 160u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 3u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable oversized provider failure makes one attempt and TooLarge makes none" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    set_fail_at(sh, 1u64)
+    assert_alloc_error(mut a, 500u64, 1u64, Error.OutOfMemory)
+    assert state_alloc_calls(sh) == 1u64 && GrowableArena.segments(a) == 0u64
+    set_fail_at(sh, 0u64)
+    let calls_before = state_alloc_calls(sh)
+    assert_alloc_error(mut a, std.u64.MAX, 1u64, Error.TooLarge)
+    assert state_alloc_calls(sh) == calls_before && GrowableArena.segments(a) == 0u64
+    assert GrowableArena.capacity(a) == 0u64 && GrowableArena.used(a) == 0u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 0u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn must_u64(r: Result<u64, Error>) -> u64 {
+    match r {
+        .Ok(v) => v,
+        .Err(_e) => { assert false; 0u64 },
+    }
+}
+
+priv fn exercise_allocator<A: Allocator + ?Discard>(mut a: A) -> u64 fails { Error } {
+    let blk = Allocator.alloc(mut a, 16u64, 8u64)?
+    Allocator.with_bytes_mut(mut a, blk, |mut view| -> () {
+        view[0u64] = 1u8
+        view[15u64] = 2u8
+    });
+    let data: [u8] = Allocator.bytes(a, blk)
+    let first: u8 = data[0u64]
+    let last: u8 = data[15u64]
+    assert data.len() == 16u64 && first == 1u8 && last == 2u8
+    let zero = Allocator.alloc(mut a, 0u64, 16u64)?
+    assert Block.is_empty(zero)
+    let zero_view: [u8] = Allocator.bytes(a, zero)
+    assert zero_view.len() == 0u64
+    Allocator.with_bytes_mut(mut a, zero, |mut v| -> () { assert v.len() == 0u64 })
+    first.to_u64() + last.to_u64()
+}
+
+test "growable alignment-triggered segments and provider UnsupportedAlignment" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 16u64)? })
+    assert b0.offset == 0u64 && GrowableArena.segments(a) == 1u64 && GrowableArena.used(a) == 1u64
+    assert state_last_alloc_align(sh) == 16u64
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 8u64)? })
+    assert b1.offset == 8u64 && GrowableArena.segments(a) == 1u64 && GrowableArena.used(a) == 9u64
+    let b2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 32u64)? })
+    assert b2.offset == 64u64 && state_last_alloc_bytes(sh) == 96u64 && state_last_alloc_align(sh) == 32u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 160u64 && GrowableArena.used(a) == 10u64
+    let b3 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 32u64)? })
+    assert b3.offset == 96u64 && GrowableArena.segments(a) == 2u64 && GrowableArena.used(a) == 42u64
+    let b4 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 64u64)? })
+    assert b4.offset == 160u64 && state_last_alloc_bytes(sh) == 144u64 && state_last_alloc_align(sh) == 64u64
+    assert GrowableArena.segments(a) == 3u64 && GrowableArena.capacity(a) == 304u64 && GrowableArena.used(a) == 43u64
+
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b0, |mut v| -> () { v[0u64] = 1u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b1, |mut v| -> () { v[0u64] = 2u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b2, |mut v| -> () { v[0u64] = 3u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b3, |mut v| -> () { v[0u64] = 4u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b4, |mut v| -> () { v[0u64] = 5u8 })
+    assert GrowableArena.bytes(a, b0)[0u64] == 1u8
+    assert GrowableArena.bytes(a, b1)[0u64] == 2u8
+    assert GrowableArena.bytes(a, b2)[0u64] == 3u8
+    assert GrowableArena.bytes(a, b3)[0u64] == 4u8
+    assert GrowableArena.bytes(a, b4)[0u64] == 5u8
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 3u64 && state_total_dealloc_bytes(sh) == 304u64
+    std.sync.Shared.release_mutex(move sh)
+
+    let sh2 = new_shared_state()
+    set_align_limit(sh2, 16u64)
+    let a2 = provider_with(sh2, 64u64)
+    assert_alloc_error(mut a2, 1u64, 32u64, Error.UnsupportedAlignment)
+    assert GrowableArena.segments(a2) == 0u64 && GrowableArena.capacity(a2) == 0u64
+    assert GrowableArena.used(a2) == 0u64 && state_dealloc_calls(sh2) == 0u64
+    set_align_limit(sh2, 0u64)
+    let c0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 1u64, 32u64)? })
+    assert c0.offset == 0u64 && GrowableArena.segments(a2) == 1u64
+    assert GrowableArena.capacity(a2) == 64u64 && state_last_alloc_align(sh2) == 32u64
+    GrowableArena.free<TestProvider, TestStorage>(move a2)
+    assert state_dealloc_calls(sh2) == 1u64
+    std.sync.Shared.release_mutex(move sh2)
+}
+
+test "growable provider violations trap without attaching a segment" {
+    let sh = new_shared_state()
+    set_violation(sh, 1u64)
+    let a = provider_with(sh, 64u64)
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64) ?? Block { offset: 0u64, len: 0u64 }
+        })
+    }
+    assert GrowableArena.segments(a) == 0u64 && GrowableArena.capacity(a) == 0u64
+    assert GrowableArena.used(a) == 0u64
+    set_violation(sh, 0u64)
+    let b = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b.offset == 0u64 && GrowableArena.segments(a) == 1u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    std.sync.Shared.release_mutex(move sh)
+
+    let sh2 = new_shared_state()
+    set_violation(sh2, 2u64)
+    let a2 = provider_with(sh2, 64u64)
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 1u64, 64u64) ?? Block { offset: 0u64, len: 0u64 }
+        })
+    }
+    assert GrowableArena.segments(a2) == 0u64 && GrowableArena.capacity(a2) == 0u64
+    assert GrowableArena.used(a2) == 0u64
+    set_violation(sh2, 0u64)
+    let c = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 1u64, 64u64)? })
+    assert c.offset == 0u64 && GrowableArena.segments(a2) == 1u64
+    assert state_last_alloc_align(sh2) == 64u64
+    GrowableArena.free<TestProvider, TestStorage>(move a2)
+    std.sync.Shared.release_mutex(move sh2)
+}
+
+test "growable allocations never span segments and virtual offsets map across growth" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 40u64, 1u64)? })
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 30u64, 1u64)? })
+    assert b0.offset == 0u64 && b1.offset == 64u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 160u64 && GrowableArena.used(a) == 70u64
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b0, |mut v| -> () {
+        for i in 0..v.len() { v[i] = 10u8 + i.to_u8() }
+    })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b1, |mut v| -> () {
+        for i in 0..v.len() { v[i] = 100u8 + i.to_u8() }
+    })
+    let d0 = GrowableArena.bytes(a, b0)
+    let d1 = GrowableArena.bytes(a, b1)
+    assert d0.len() == 40u64 && d1.len() == 30u64
+    assert d0[39u64] == 49u8 && d1[0u64] == 100u8 && d1[29u64] == 129u8
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 2u64 && state_total_dealloc_bytes(sh) == 160u64
+    std.sync.Shared.release_mutex(move sh)
+
+    let sh2 = new_shared_state()
+    let a2 = provider_with(sh2, 32u64)
+    let c0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 8u64, 1u64)? })
+    let c1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 16u64, 1u64)? })
+    let _fill0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 8u64, 1u64)? })
+    let c2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 4u64, 1u64)? })
+    let c3 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 44u64, 1u64)? })
+    let c4 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 12u64, 1u64)? })
+    assert c0.offset == 0u64 && c1.offset == 8u64 && c2.offset == 32u64 && c3.offset == 36u64 && c4.offset == 80u64
+    assert GrowableArena.segments(a2) == 3u64 && GrowableArena.capacity(a2) == 152u64 && GrowableArena.used(a2) == 92u64
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c0, |mut v| -> () { v[0u64] = 1u8; v[7u64] = 2u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c1, |mut v| -> () { v[0u64] = 3u8; v[15u64] = 4u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c2, |mut v| -> () { v[0u64] = 5u8; v[3u64] = 6u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c3, |mut v| -> () { v[0u64] = 7u8; v[43u64] = 8u8 })
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c4, |mut v| -> () { v[0u64] = 9u8; v[11u64] = 10u8 })
+    assert GrowableArena.bytes(a2, c0)[7u64] == 2u8
+    assert GrowableArena.bytes(a2, c1)[15u64] == 4u8
+    assert GrowableArena.bytes(a2, c2)[3u64] == 6u8
+    assert GrowableArena.bytes(a2, c3)[43u64] == 8u8
+    assert GrowableArena.bytes(a2, c4)[11u64] == 10u8
+
+    let zero = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 0u64, 8u64)? })
+    assert Block.is_empty(zero) && GrowableArena.bytes(a2, zero).len() == 0u64
+
+    GrowableArena.reset<TestProvider, TestStorage>(mut a2)
+    assert GrowableArena.segments(a2) == 1u64 && GrowableArena.capacity(a2) == 72u64 && GrowableArena.used(a2) == 0u64
+    assert state_dealloc_calls(sh2) == 2u64 && state_total_dealloc_bytes(sh2) == 80u64
+    let fresh = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a2, 4u64, 1u64)? })
+    assert fresh.offset == 0u64 && GrowableArena.used(a2) == 4u64
+    assert GrowableArena.bytes(a2, zero).len() == 0u64
+    let zero_res2: u64 = GrowableArena.with_bytes_mut<TestProvider, TestStorage, u64, CallbackErr>(mut a2, zero, |mut v| -> u64 {
+        assert v.len() == 0u64
+        11u64
+    })
+    assert zero_res2 == 11u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a2, c0) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a2, c2) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a2, c4) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = Allocator.bytes(a2, c4) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a2, c2, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut a2, c2, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    assert GrowableArena.used(a2) == 4u64 && GrowableArena.bytes(a2, fresh).len() == 4u64
+    GrowableArena.free<TestProvider, TestStorage>(move a2)
+    assert state_dealloc_calls(sh2) == 3u64 && state_total_dealloc_bytes(sh2) == 152u64
+    std.sync.Shared.release_mutex(move sh2)
+}
+
+test "growable reset retains newest segment, releases earlier once, and preserves unwiped bytes" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 32u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    let _b_fill = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 24u64, 1u64)? })
+    let b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    let _b1_fill = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 44u64, 1u64)? })
+    let b3 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    assert GrowableArena.segments(a) == 3u64 && GrowableArena.capacity(a) == 152u64 && GrowableArena.used(a) == 84u64
+    assert b0.offset == 0u64 && b1.offset == 32u64 && b3.offset == 80u64
+    GrowableArena.with_bytes_mut<TestProvider, TestStorage, (), CallbackErr>(mut a, b3, |mut v| -> () {
+        v[0u64] = 0xABu8
+        v[1u64] = 0xCDu8
+        v[3u64] = 0xEFu8
+    })
+    let allocs_before = state_alloc_calls(sh)
+    GrowableArena.reset<TestProvider, TestStorage>(mut a)
+    assert state_alloc_calls(sh) == allocs_before
+    assert state_dealloc_calls(sh) == 2u64 && state_total_dealloc_bytes(sh) == 80u64
+    assert GrowableArena.segments(a) == 1u64 && GrowableArena.capacity(a) == 72u64 && GrowableArena.used(a) == 0u64
+    let again = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    assert again.offset == 0u64 && GrowableArena.used(a) == 8u64 && state_alloc_calls(sh) == allocs_before
+    let bytes = GrowableArena.bytes(a, again)
+    assert bytes.len() == 8u64 && bytes[0u64] == 0xABu8 && bytes[1u64] == 0xCDu8 && bytes[3u64] == 0xEFu8
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a, b3) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a, b1) })
+    }
+    GrowableArena.reset<TestProvider, TestStorage>(mut a)
+    assert state_dealloc_calls(sh) == 2u64 && GrowableArena.segments(a) == 1u64
+    assert GrowableArena.capacity(a) == 72u64 && GrowableArena.used(a) == 0u64
+    let again2 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    assert again2.offset == 0u64 && GrowableArena.bytes(a, again2)[0u64] == 0xABu8
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 3u64 && state_total_dealloc_bytes(sh) == 152u64
+    std.sync.Shared.release_mutex(move sh)
+
+    let sh2 = new_shared_state()
+    let a2 = provider_with(sh2, 16u64)
+    GrowableArena.reset<TestProvider, TestStorage>(mut a2)
+    GrowableArena.free<TestProvider, TestStorage>(move a2)
+    assert state_dealloc_calls(sh2) == 0u64 && state_alloc_calls(sh2) == 0u64
+    std.sync.Shared.release_mutex(move sh2)
+}
+
+test "growable free releases all segments including retained exactly once" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 16u64)
+    let _b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 16u64, 1u64)? })
+    let _b1 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 40u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 2u64 && state_total_dealloc_bytes(sh) == 40u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable callback result, failure propagation, and Allocator delegation" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    let b0 = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 16u64, 8u64)? })
+    let result = GrowableArena.with_bytes_mut<TestProvider, TestStorage, u64, CallbackErr>(mut a, b0, |mut v| -> u64 {
+        v[0u64] = 0x33u8
+        v[15u64] = 0x44u8
+        42u64
+    })
+    assert result == 42u64
+    assert GrowableArena.used(a) == 16u64 && GrowableArena.segments(a) == 1u64
+    let failed = try {
+        let _ = GrowableArena.with_bytes_mut<TestProvider, TestStorage, u64, CallbackErr>(mut a, b0, |mut v| -> u64 {
+            v[1u64] = 0x22u8
+            if v.len() == 16u64 { fail CallbackErr { tag: 7u64 } }
+            0u64
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 7u64,
+    }
+    assert failed
+    assert GrowableArena.used(a) == 16u64 && GrowableArena.segments(a) == 1u64
+    let data = GrowableArena.bytes(a, b0)
+    assert data[0u64] == 0x33u8 && data[1u64] == 0x22u8 && data[15u64] == 0x44u8
+    let sum = must_u64(try { exercise_allocator(mut a)? })
+    assert sum == 3u64 && GrowableArena.used(a) == 32u64
+    Allocator.with_bytes_mut(mut a, b0, |mut v| -> () { v[2u64] = 0x99u8 })
+    assert Allocator.bytes(a, b0)[2u64] == 0x99u8
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 1u64 && state_total_dealloc_bytes(sh) == 64u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn assert_alloc_error<A: Allocator + ?Discard>(mut a: A, bytes: u64, align: u64, want: Error) {
+    let got: Option<Error> = try {
+        let _ = Allocator.alloc(mut a, bytes, align)?
+        Option<Error>.None
+    } catch {
+        e => Option<Error>.Some(e)
+    }
+    match got {
+        .Some(e) => assert e == want,
+        .None => assert false,
+    }
+}
+
+test "fixed bump exact-fit, one over, zero capacity" {
+    let b = FixedBump.with_capacity(16u64)
+    let full = must_block(try { FixedBump.alloc(mut b, 16u64, 16u64)? })
+    assert Block.len(full) == 16u64 && !Block.is_empty(full)
+    assert FixedBump.used(b) == 16u64 && FixedBump.capacity(b) == 16u64 && FixedBump.remaining(b) == 0u64
+    assert_alloc_error(mut b, 1u64, 1u64, Error.Exhausted)
+    assert FixedBump.used(b) == 16u64 && FixedBump.remaining(b) == 0u64
+    let z = FixedBump.with_capacity(0u64)
+    assert FixedBump.used(z) == 0u64 && FixedBump.capacity(z) == 0u64 && FixedBump.remaining(z) == 0u64
+    assert_alloc_error(mut z, 1u64, 1u64, Error.Exhausted)
+}
+
+test "fixed bump alignment sweep and rejection above 16" {
+    let b = FixedBump.with_capacity(1024u64)
+    let aligns: [u64; 5] = [1u64, 2u64, 4u64, 8u64, 16u64]
+    let expected: [u64; 5] = [1u64, 3u64, 5u64, 9u64, 17u64]
+    for i in 0..5u64 {
+        let blk = must_block(try { FixedBump.alloc(mut b, 1u64, aligns[i])? })
+        assert Block.len(blk) == 1u64 && !Block.is_empty(blk)
+        assert FixedBump.used(b) == expected[i]
+    }
+    let before = FixedBump.used(b)
+    assert_alloc_error(mut b, 1u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 1u64, 64u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 0u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 1u64, 1u64 << 63u64, Error.UnsupportedAlignment)
+    assert FixedBump.used(b) == before
+}
+
+test "fixed bump invalid alignments, zero-size, padding and reset" {
+    let z = FixedBump.with_capacity(0u64)
+    let al: [u64; 5] = [1u64, 2u64, 4u64, 8u64, 16u64]
+    for i in 0..5u64 {
+        let blk = must_block(try { FixedBump.alloc(mut z, 0u64, al[i])? })
+        assert Block.is_empty(blk) && FixedBump.used(z) == 0u64
+        assert FixedBump.bytes(z, blk).len() == 0u64
+        FixedBump.with_bytes_mut<(), CallbackErr>(mut z, blk, |mut v| -> () { assert v.len() == 0u64 })
+    }
+    let bad: [u64; 4] = [0u64, 3u64, 6u64, std.u64.MAX]
+    for i in 0..4u64 {
+        assert_alloc_error(mut z, 0u64, bad[i], Error.InvalidAlignment)
+        assert_alloc_error(mut z, 1u64, bad[i], Error.InvalidAlignment)
+    }
+    assert_alloc_error(mut z, 0u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut z, 1u64, 1u64, Error.Exhausted)
+
+    let b = FixedBump.with_capacity(64u64)
+    let a = must_block(try { FixedBump.alloc(mut b, 3u64, 1u64)? })
+    let c = must_block(try { FixedBump.alloc(mut b, 2u64, 8u64)? })
+    let d = must_block(try { FixedBump.alloc(mut b, 1u64, 4u64)? })
+    let e = must_block(try { FixedBump.alloc(mut b, 1u64, 16u64)? })
+    assert FixedBump.used(b) == 17u64 && FixedBump.remaining(b) == 47u64
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, a, |mut v| -> () {
+        assert v.len() == Block.len(a)
+        v[0u64] = 1u8
+        v[2u64] = 11u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, c, |mut v| -> () {
+        assert v.len() == Block.len(c)
+        v[1u64] = 22u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, d, |mut v| -> () {
+        assert v.len() == Block.len(d)
+        v[0u64] = 33u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, e, |mut v| -> () {
+        assert v.len() == Block.len(e)
+        v[0u64] = 44u8
+    })
+    assert FixedBump.bytes(b, a)[2u64] == 11u8 && FixedBump.bytes(b, c)[1u64] == 22u8
+    assert FixedBump.bytes(b, d)[0u64] == 33u8 && FixedBump.bytes(b, e)[0u64] == 44u8
+    assert Block.len(d) == 1u64 && Block.len(e) == 1u64
+    FixedBump.reset(mut b)
+    assert FixedBump.used(b) == 0u64 && FixedBump.capacity(b) == 64u64 && FixedBump.remaining(b) == 64u64
+    let again = must_block(try { FixedBump.alloc(mut b, 8u64, 8u64)? })
+    assert FixedBump.bytes(b, again)[0u64] == 1u8
+    assert_alloc_error(mut b, 64u64, 1u64, Error.Exhausted)
+    assert FixedBump.used(b) == 8u64
+}
+
+test "fixed bump padding-only overflow past capacity is Exhausted unchanged" {
+    let b = FixedBump.with_capacity(12u64)
+    let one = must_block(try { FixedBump.alloc(mut b, 5u64, 1u64)? })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, one, |mut v| -> () {
+        assert v.len() == 5u64
+        v[0u64] = 0x55u8
+    })
+    assert Block.len(one) == 5u64 && FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 7u64
+    assert_alloc_error(mut b, 1u64, 16u64, Error.Exhausted)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 7u64
+    let data = FixedBump.bytes(b, one)
+    assert data.len() == 5u64 && data[0u64] == 0x55u8
+}
+
+test "fixed bump from_bytes, storage views, callback and stale traps" {
+    let src = std.bytes.Bytes.zeroed(20u64)
+    let raw = src.slice_mut(0u64, 20u64)
+    raw[3u64] = 0xABu8
+    raw[19u64] = 0xCDu8
+    let b = FixedBump.from_bytes(move src)
+    assert FixedBump.capacity(b) == 20u64 && FixedBump.used(b) == 0u64
+    let blk = must_block(try { FixedBump.alloc(mut b, 20u64, 1u64)? })
+    let data = FixedBump.bytes(b, blk)
+    assert data.len() == 20u64 && data[3u64] == 0xABu8 && data[19u64] == 0xCDu8
+    assert Storage.len(b.storage) == FixedBump.capacity(b)
+
+    let bytes = std.bytes.Bytes.zeroed(4u64)
+    assert Storage.len(bytes) == 4u64 && Storage.base_align(bytes) == 16u64
+    let read = Storage.view_of(bytes)
+    assert read.len() == 4u64 && read[1u64] == 0u8
+    Storage.with_view_mut(mut bytes, |mut v| -> () { v[1u64] = 0x7Fu8 })
+    assert Storage.view_of(bytes)[1u64] == 0x7Fu8
+    let mutable = Storage.view_of_mut(mut bytes)
+    assert mutable.len() == 4u64 && mutable[1u64] == 0x7Fu8
+
+    let b2 = FixedBump.with_capacity(64u64)
+    let keep = must_block(try { FixedBump.alloc(mut b2, 8u64, 8u64)? })
+    let result: u64 = FixedBump.with_bytes_mut<u64, CallbackErr>(mut b2, keep, |mut v| -> u64 {
+        v[0u64] = 0x33u8
+        v[7u64] = 0x44u8
+        42u64
+    })
+    assert result == 42u64
+    let failed = try {
+        let _ = FixedBump.with_bytes_mut<u64, CallbackErr>(mut b2, keep, |mut v| -> u64 {
+            v[1u64] = 0x22u8
+            if v.len() == 8u64 { fail CallbackErr { tag: 7u64 } }
+            0u64
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 7u64,
+    }
+    assert failed && FixedBump.bytes(b2, keep)[1u64] == 0x22u8
+    let low = must_block(try { FixedBump.alloc(mut b2, 8u64, 1u64)? })
+    FixedBump.reset(mut b2)
+    let fresh = must_block(try { FixedBump.alloc(mut b2, 4u64, 1u64)? })
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(b2, low) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = Allocator.bytes(b2, low) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            FixedBump.with_bytes_mut<(), CallbackErr>(mut b2, low, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut b2, low, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    assert FixedBump.used(b2) == 4u64 && FixedBump.bytes(b2, fresh).len() == 4u64
+}
+
+test "fixed bump Allocator generic helper and failure propagation" {
+    let b = FixedBump.with_capacity(64u64)
+    let sum = must_u64(try { exercise_allocator(mut b)? })
+    assert sum == 3u64 && FixedBump.used(b) == 16u64
+    let blk = must_block(try { Allocator.alloc(mut b, 4u64, 4u64)? })
+    Allocator.with_bytes_mut(mut b, blk, |mut v| -> () { v[0u64] = 9u8 })
+    assert Allocator.bytes(b, blk)[0u64] == 9u8
+    let tiny = FixedBump.with_capacity(8u64)
+    let got: Option<Error> = try {
+        let _ = exercise_allocator(mut tiny)?
+        Option<Error>.None
+    } catch {
+        e => Option<Error>.Some(e)
+    }
+    match got {
+        .Some(e) => assert e == Error.Exhausted,
+        .None => assert false,
+    }
+    assert FixedBump.used(tiny) == 0u64 && FixedBump.remaining(tiny) == 8u64
+}
+
+@derive(Copy)
+priv struct OwnedProvider {
+    priv alloc_calls: u64,
+    priv dealloc_calls: u64,
+    priv total_dealloc_bytes: u64,
+    priv last_alloc_bytes: u64,
+    priv fail_at_call: u64,
+}
+
+priv fn OwnedProvider.make() -> OwnedProvider {
+    OwnedProvider {
+        alloc_calls: 0u64,
+        dealloc_calls: 0u64,
+        total_dealloc_bytes: 0u64,
+        last_alloc_bytes: 0u64,
+        fail_at_call: 0u64,
+    }
+}
+
+impl Backing<TestStorage> for OwnedProvider {
+    fn alloc(mut b: OwnedProvider, bytes: u64, align: u64) -> TestStorage fails { Error } {
+        b.alloc_calls = b.alloc_calls + 1u64
+        b.last_alloc_bytes = bytes
+        if b.fail_at_call != 0u64 && b.alloc_calls == b.fail_at_call {
+            fail Error.OutOfMemory
+        }
+        let declared_align: u64 = if align > 16u64 { align } else { 16u64 }
+        TestStorage.make(bytes, declared_align)
+    }
+    fn dealloc(mut b: OwnedProvider, move segment: TestStorage) {
+        let n: u64 = Storage.len(segment)
+        b.dealloc_calls = b.dealloc_calls + 1u64
+        b.total_dealloc_bytes = b.total_dealloc_bytes + n
+    }
+}
+
+priv fn owned_provider_with(page: u64) -> GrowableArena<OwnedProvider, TestStorage> {
+    GrowableArena.with_provider_page<OwnedProvider, TestStorage>(OwnedProvider.make(), page)
+}
+
+priv fn must_scratch_alloc<A: Scratchable + Allocator + ?Discard>(mut s: Scratch<A>, bytes: u64, align: u64) -> Block {
+    must_block(try { Scratch.alloc<A>(mut s, bytes, align)? })
+}
+
+test "scratch over fixed bump rewinds used, invalidates scratch blocks, and keeps earlier blocks" {
+    let b = FixedBump.with_capacity(64u64)
+    let pre = must_block(try { FixedBump.alloc(mut b, 8u64, 1u64)? })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, pre, |mut v| -> () { v[0u64] = 0x11u8; v[7u64] = 0x22u8 })
+    let s = Scratch.start<FixedBump>(move b)
+    let sc = must_scratch_alloc<FixedBump>(mut s, 8u64, 1u64)
+    assert sc.offset == 8u64
+    let res = Scratch.with_bytes_mut<FixedBump, u64, CallbackErr>(mut s, sc, |mut v| -> u64 {
+        v[0u64] = 0x33u8
+        v[7u64] = 0x44u8
+        42u64
+    })
+    assert res == 42u64 && Scratch.bytes<FixedBump>(s, sc)[0u64] == 0x33u8
+    let failed = try {
+        let _ = Scratch.with_bytes_mut<FixedBump, u64, CallbackErr>(mut s, sc, |mut v| -> u64 {
+            v[1u64] = 0x55u8
+            if v.len() == 8u64 { fail CallbackErr { tag: 9u64 } }
+            0u64
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 9u64,
+    }
+    assert failed && Scratch.bytes<FixedBump>(s, sc)[1u64] == 0x55u8
+    let back = Scratch.finish<FixedBump>(move s)
+    assert FixedBump.used(back) == 8u64 && FixedBump.capacity(back) == 64u64
+    let prebytes = FixedBump.bytes(back, pre)
+    assert prebytes.len() == 8u64 && prebytes[0u64] == 0x11u8 && prebytes[7u64] == 0x22u8
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(back, sc) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            FixedBump.with_bytes_mut<(), CallbackErr>(mut back, sc, |mut v| -> () {})
+        })
+    }
+    let reused = must_block(try { FixedBump.alloc(mut back, 8u64, 8u64)? })
+    assert reused.offset == 8u64 && FixedBump.bytes(back, reused)[0u64] == 0x33u8 && FixedBump.bytes(back, reused)[1u64] == 0x55u8
+}
+
+test "scratch over growable releases added segments and restores parent metrics" {
+    let a = owned_provider_with(32u64)
+    let pre = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, (), CallbackErr>(mut a, pre, |mut v| -> () {
+        v[0u64] = 0x11u8
+        v[7u64] = 0x22u8
+    })
+    let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a)
+    let s0 = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 4u64, 1u64)
+    assert s0.offset == 8u64
+    Scratch.with_bytes_mut<GrowableArena<OwnedProvider, TestStorage>, (), CallbackErr>(mut s, s0, |mut v| -> () {
+        v[0u64] = 0x66u8
+    })
+    let s1 = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 30u64, 1u64)
+    assert s1.offset == 32u64
+    let s2 = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 50u64, 1u64)
+    assert s2.offset == 80u64
+    let failed = try {
+        let _ = Scratch.with_bytes_mut<GrowableArena<OwnedProvider, TestStorage>, u64, CallbackErr>(mut s, s0, |mut v| -> u64 {
+            v[1u64] = 0x77u8
+            if v.len() == 4u64 { fail CallbackErr { tag: 3u64 } }
+            0u64
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 3u64,
+    }
+    assert failed && Scratch.bytes<GrowableArena<OwnedProvider, TestStorage>>(s, s0)[1u64] == 0x77u8
+    let back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+    assert back.provider.dealloc_calls == 2u64 && back.provider.total_dealloc_bytes == 120u64
+    assert GrowableArena.segments(back) == 1u64 && GrowableArena.capacity(back) == 32u64 && GrowableArena.used(back) == 8u64
+    let prebytes = GrowableArena.bytes(back, pre)
+    assert prebytes.len() == 8u64 && prebytes[0u64] == 0x11u8 && prebytes[7u64] == 0x22u8
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back, s0) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back, s1) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back, s2) })
+    }
+    let reuse = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut back, 4u64, 1u64)? })
+    assert reuse.offset == 8u64 && GrowableArena.bytes(back, reuse)[0u64] == 0x66u8 && GrowableArena.bytes(back, reuse)[1u64] == 0x77u8
+    GrowableArena.free<OwnedProvider, TestStorage>(move back)
+}
+
+test "scratch over growable same-segment rewind and empty-growable rewind" {
+    let a = owned_provider_with(32u64)
+    let pre = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a)
+    let sc = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 8u64, 1u64)
+    assert sc.offset == 8u64
+    let back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+    assert back.provider.dealloc_calls == 0u64 && back.provider.alloc_calls == 1u64
+    assert GrowableArena.segments(back) == 1u64 && GrowableArena.capacity(back) == 32u64 && GrowableArena.used(back) == 8u64
+    assert GrowableArena.bytes(back, pre).len() == 8u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back, sc) })
+    }
+    GrowableArena.free<OwnedProvider, TestStorage>(move back)
+
+    let a2 = owned_provider_with(32u64)
+    let s2 = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a2)
+    let empty_back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s2)
+    assert GrowableArena.segments(empty_back) == 0u64 && empty_back.provider.dealloc_calls == 0u64
+
+    let s3 = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move empty_back)
+    let sb = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s3, 4u64, 1u64)
+    assert sb.offset == 0u64
+    let after = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s3)
+    assert after.provider.dealloc_calls == 1u64 && after.provider.total_dealloc_bytes == 32u64
+    assert GrowableArena.segments(after) == 0u64 && GrowableArena.capacity(after) == 0u64 && GrowableArena.used(after) == 0u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(after, sb) })
+    }
+    GrowableArena.free<OwnedProvider, TestStorage>(move after)
+}
+
+test "nested scratch over fixed bump and growable preserves outer marks" {
+    let b = FixedBump.with_capacity(64u64)
+    let pre = must_block(try { FixedBump.alloc(mut b, 8u64, 1u64)? })
+    let outer = Scratch.start<FixedBump>(move b)
+    let o1 = must_scratch_alloc<FixedBump>(mut outer, 8u64, 1u64)
+    assert o1.offset == 8u64
+    let inner = Scratch.start<Scratch<FixedBump>>(move outer)
+    let i1 = must_scratch_alloc<Scratch<FixedBump>>(mut inner, 8u64, 1u64)
+    assert i1.offset == 16u64
+    Scratch.with_bytes_mut<Scratch<FixedBump>, (), CallbackErr>(mut inner, i1, |mut v| -> () { v[0u64] = 0x88u8 })
+    let outer2 = Scratch.finish<Scratch<FixedBump>>(move inner)
+    assert Scratch.bytes<FixedBump>(outer2, o1).len() == 8u64
+    let o2 = must_scratch_alloc<FixedBump>(mut outer2, 8u64, 1u64)
+    assert o2.offset == 16u64
+    Scratch.with_bytes_mut<FixedBump, (), CallbackErr>(mut outer2, o2, |mut v| -> () { v[1u64] = 0x99u8 })
+    let back = Scratch.finish<FixedBump>(move outer2)
+    assert FixedBump.used(back) == 8u64 && FixedBump.bytes(back, pre).len() == 8u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(back, o1) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(back, i1) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(back, o2) })
+    }
+
+    let a = owned_provider_with(32u64)
+    let pre2 = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    let outer_g = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a)
+    let g1 = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut outer_g, 24u64, 1u64)
+    assert g1.offset == 8u64
+    let inner_g = Scratch.start<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(move outer_g)
+    let gi = must_scratch_alloc<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(mut inner_g, 4u64, 1u64)
+    assert gi.offset == 32u64
+    let outer_g2 = Scratch.finish<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(move inner_g)
+    let g2 = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut outer_g2, 4u64, 1u64)
+    assert g2.offset == 32u64
+    let back_g = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move outer_g2)
+    assert back_g.provider.dealloc_calls == 2u64 && back_g.provider.total_dealloc_bytes == 96u64
+    assert GrowableArena.segments(back_g) == 1u64 && GrowableArena.capacity(back_g) == 32u64 && GrowableArena.used(back_g) == 8u64
+    assert GrowableArena.bytes(back_g, pre2).len() == 8u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back_g, g1) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back_g, gi) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(back_g, g2) })
+    }
+    GrowableArena.free<OwnedProvider, TestStorage>(move back_g)
+}
+
+priv fn scratch_abort_growable_checked(move s: Scratch<GrowableArena<OwnedProvider, TestStorage>>, pre: Block) {
+    let back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+    assert back.provider.alloc_calls == 3u64
+    assert back.provider.dealloc_calls == 1u64
+    assert back.provider.total_dealloc_bytes == 48u64
+    assert GrowableArena.segments(back) == 1u64
+    assert GrowableArena.capacity(back) == 32u64
+    assert GrowableArena.used(back) == 4u64
+    let pv = GrowableArena.bytes(back, pre)
+    assert pv.len() == 4u64 && pv[0u64] == 0x5Au8 && pv[3u64] == 0xA5u8
+    GrowableArena.free<OwnedProvider, TestStorage>(move back)
+}
+
+priv fn run_failing_scratch(move a: GrowableArena<OwnedProvider, TestStorage>, pre: Block) -> Block fails { Error } {
+    let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a)
+    defer scratch_abort_growable_checked(move s, pre)
+    let _ = Scratch.alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 40u64, 1u64)?
+    Scratch.alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 100u64, 1u64)?
+}
+
+test "scratch linear guard finish runs on failure path and Allocator trait works" {
+    let p = OwnedProvider.make()
+    p.fail_at_call = 3u64
+    let a = GrowableArena.with_provider_page<OwnedProvider, TestStorage>(move p, 32u64)
+    let pre = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    assert Block.len(pre) == 4u64
+    GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, (), CallbackErr>(mut a, pre, |mut v| -> () {
+        v[0u64] = 0x5Au8
+        v[3u64] = 0xA5u8
+    })
+    let got: Option<Error> = try {
+        let _ = run_failing_scratch(move a, pre)?
+        Option<Error>.None
+    } catch {
+        e => Option<Error>.Some(e)
+    }
+    match got {
+        .Some(e) => assert e == Error.OutOfMemory,
+        .None => assert false,
+    }
+
+    let b = FixedBump.with_capacity(64u64)
+    let s = Scratch.start<FixedBump>(move b)
+    let sum = must_u64(try { exercise_allocator(mut s)? })
+    assert sum == 3u64
+    let back = Scratch.finish<FixedBump>(move s)
+    assert FixedBump.used(back) == 0u64 && FixedBump.capacity(back) == 64u64
+}
+
+test "growable default page is 4096 and scratch zero-size delegates" {
+    let sh = new_shared_state()
+    let a = GrowableArena.with_provider<TestProvider, TestStorage>(TestProvider { state: sh })
+    let b = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b.offset == 0u64 && GrowableArena.capacity(a) == 4096u64
+    assert state_last_alloc_bytes(sh) == 4096u64 && state_alloc_calls(sh) == 1u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 1u64 && state_total_dealloc_bytes(sh) == 4096u64
+    std.sync.Shared.release_mutex(move sh)
+
+    let fixed = FixedBump.with_capacity(32u64)
+    let s = Scratch.start<FixedBump>(move fixed)
+    let z = must_scratch_alloc<FixedBump>(mut s, 0u64, 16u64)
+    assert Block.is_empty(z) && Scratch.bytes<FixedBump>(s, z).len() == 0u64
+    assert_alloc_error(mut s, 0u64, 3u64, Error.InvalidAlignment)
+    assert_alloc_error(mut s, 0u64, 32u64, Error.UnsupportedAlignment)
+    let back = Scratch.finish<FixedBump>(move s)
+    assert FixedBump.used(back) == 0u64
+}
+
+@derive(Copy)
+priv struct ModelSeg {
+    priv vbase: u64,
+    priv cap: u64,
+    priv used: u64,
+    priv base_align: u64,
+}
+
+priv struct Model {
+    priv segs: Vec<ModelSeg>,
+    priv alloc_calls: u64,
+    priv dealloc_calls: u64,
+    priv dealloc_bytes: u64,
+    priv last_alloc_bytes: u64,
+}
+
+priv fn Model.new() -> Model {
+    Model {
+        segs: Vec.new<ModelSeg>(),
+        alloc_calls: 0u64,
+        dealloc_calls: 0u64,
+        dealloc_bytes: 0u64,
+        last_alloc_bytes: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn model_grow(c: u64) -> u64 {
+    c + (c + 1u64) / 2u64
+}
+
+priv fn model_alloc(mut m: Model, page: u64, bytes: u64, align: u64) -> Block {
+    if bytes == 0u64 { return Block { offset: 0u64, len: 0u64 } }
+    let count: u64 = m.segs.len()
+    if count > 0u64 {
+        let idx: u64 = count - 1u64
+        let base_align: u64 = m.segs[idx].base_align
+        if align <= base_align {
+            let used: u64 = m.segs[idx].used
+            let cap: u64 = m.segs[idx].cap
+            let rem: u64 = used & (align - 1u64)
+            let pad: u64 = if rem == 0u64 { 0u64 } else { align - rem }
+            let start: u64 = used + pad
+            if start <= cap && bytes <= cap - start {
+                let offset: u64 = m.segs[idx].vbase + start
+                m.segs[idx].used = start + bytes
+                return Block { offset: offset, len: bytes }
+            }
+        }
+    }
+    let base_cap: u64 = if count == 0u64 { page } else { model_grow(m.segs[count - 1u64].cap) }
+    let target: u64 = base_cap
+    while target < bytes { target = model_grow(target) }
+    let vbase: u64 = if count == 0u64 { 0u64 } else { m.segs[count - 1u64].vbase + m.segs[count - 1u64].cap }
+    let declared_align: u64 = if align > 16u64 { align } else { 16u64 }
+    m.alloc_calls = m.alloc_calls + 1u64
+    m.last_alloc_bytes = target
+    m.segs.push(ModelSeg { vbase: vbase, cap: target, used: bytes, base_align: declared_align })
+    Block { offset: vbase, len: bytes }
+}
+
+priv fn model_reset(mut m: Model) {
+    let count: u64 = m.segs.len()
+    if count == 0u64 { return }
+    let i: u64 = 0u64
+    while i + 1u64 < count {
+        m.dealloc_calls = m.dealloc_calls + 1u64
+        m.dealloc_bytes = m.dealloc_bytes + m.segs[i].cap
+        i = i + 1u64
+    }
+    let last_cap: u64 = m.segs[count - 1u64].cap
+    let last_align: u64 = m.segs[count - 1u64].base_align
+    m.segs.truncate(1u64)
+    m.segs[0] = ModelSeg { vbase: 0u64, cap: last_cap, used: 0u64, base_align: last_align }
+}
+
+priv fn model_rewind(mut m: Model, mark_segs: u64, mark_used: u64) {
+    let count: u64 = m.segs.len()
+    let i: u64 = mark_segs
+    while i < count {
+        m.dealloc_calls = m.dealloc_calls + 1u64
+        m.dealloc_bytes = m.dealloc_bytes + m.segs[i].cap
+        i = i + 1u64
+    }
+    m.segs.truncate(mark_segs)
+    if mark_segs > 0u64 {
+        m.segs[mark_segs - 1u64].used = mark_used
+    }
+}
+
+priv fn assert_arena_matches(a: GrowableArena<OwnedProvider, TestStorage>, m: Model) {
+    let count: u64 = m.segs.len()
+    let cap: u64 = 0u64
+    let used: u64 = 0u64
+    for i in 0..count {
+        cap = cap + m.segs[i].cap
+        used = used + m.segs[i].used
+    }
+    assert GrowableArena.segments(a) == count
+    assert GrowableArena.capacity(a) == cap
+    assert GrowableArena.used(a) == used
+    assert a.provider.alloc_calls == m.alloc_calls
+    assert a.provider.dealloc_calls == m.dealloc_calls
+    assert a.provider.total_dealloc_bytes == m.dealloc_bytes
+    assert a.provider.last_alloc_bytes == m.last_alloc_bytes
+}
+
+priv fn fill_pattern<A: Allocator + ?Discard>(mut a: A, block: Block) {
+    let base: u64 = block.offset
+    Allocator.with_bytes_mut(mut a, block, |mut v| -> () {
+        for i in 0..v.len() {
+            v[i] = ((base + i) % 251u64).to_u8()
+        }
+    })
+}
+
+priv fn check_pattern<A: Allocator + ?Discard>(a: A, block: Block) {
+    let base: u64 = block.offset
+    let v: [u8] = Allocator.bytes(a, block)
+    assert v.len() == block.len
+    for i in 0..v.len() {
+        assert v[i].to_u64() == (base + i) % 251u64
+    }
+}
+
+test "randomized model oracle mixing alloc, bytes, reset, and scratch" {
+    let seeds: [u64; 4] = [3u64, 11u64, 97u64, 2026u64]
+    let aligns: [u64; 7] = [1u64, 2u64, 4u64, 8u64, 16u64, 32u64, 64u64]
+    for si in 0..4u64 {
+        let page: u64 = 32u64
+        let arena = owned_provider_with(page)
+        let m = Model.new()
+        let blocks = Vec.new<Block>()
+        let rnd: u64 = seeds[si]
+        for _step in 0..140u64 {
+            rnd = lcg_next(rnd)
+            let kind: u64 = rnd % 10u64
+            if kind < 5u64 {
+                let bytes: u64 = if (rnd >> 8u64) % 9u64 == 0u64 { 0u64 } else { 1u64 + ((rnd >> 8u64) % 48u64) }
+                let align: u64 = aligns[(rnd >> 20u64) % 7u64]
+                let seg_before: u64 = GrowableArena.segments(arena)
+                let cap_before: u64 = GrowableArena.capacity(arena)
+                let used_before: u64 = GrowableArena.used(arena)
+                let blk = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut arena, bytes, align)? })
+                let expected = model_alloc(mut m, page, bytes, align)
+                assert Block.len(blk) == Block.len(expected)
+                assert blk.offset == expected.offset
+                if bytes == 0u64 {
+                    assert Block.is_empty(blk)
+                    assert GrowableArena.segments(arena) == seg_before
+                    assert GrowableArena.capacity(arena) == cap_before
+                    assert GrowableArena.used(arena) == used_before
+                } else {
+                    assert m.segs.len() > 0u64
+                    fill_pattern<GrowableArena<OwnedProvider, TestStorage>>(mut arena, blk)
+                    check_pattern<GrowableArena<OwnedProvider, TestStorage>>(arena, blk)
+                    blocks.push(blk)
+                }
+                assert_arena_matches(arena, m)
+            } else if kind < 8u64 {
+                let n: u64 = blocks.len()
+                if n > 0u64 {
+                    let idx: u64 = (rnd >> 16u64) % n
+                    let blk: Block = blocks[idx]
+                    check_pattern<GrowableArena<OwnedProvider, TestStorage>>(arena, blk)
+                    fill_pattern<GrowableArena<OwnedProvider, TestStorage>>(mut arena, blk)
+                    check_pattern<GrowableArena<OwnedProvider, TestStorage>>(arena, blk)
+                }
+                assert_arena_matches(arena, m)
+            } else if kind == 8u64 {
+                GrowableArena.reset<OwnedProvider, TestStorage>(mut arena)
+                model_reset(mut m)
+                blocks.truncate(0u64)
+                assert_arena_matches(arena, m)
+            } else {
+                let mark_segs: u64 = m.segs.len()
+                let mark_used: u64 = if mark_segs == 0u64 { 0u64 } else { m.segs[mark_segs - 1u64].used }
+                let mark_blocks: u64 = blocks.len()
+                let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move arena)
+                let scratch_block = Block { offset: 0u64, len: 0u64 }
+                let have_scratch_block: bool = false
+                let inner_ops: u64 = 1u64 + ((rnd >> 24u64) % 3u64)
+                let inner_rnd: u64 = rnd
+                for _j in 0..inner_ops {
+                    inner_rnd = lcg_next(inner_rnd)
+                    let sub: u64 = inner_rnd % 4u64
+                    if sub < 3u64 {
+                        let bytes: u64 = if (inner_rnd >> 8u64) % 7u64 == 0u64 { 0u64 } else { 1u64 + ((inner_rnd >> 8u64) % 40u64) }
+                        let align: u64 = aligns[(inner_rnd >> 20u64) % 7u64]
+                        let blk = must_block(try { Scratch.alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, bytes, align)? })
+                        let expected = model_alloc(mut m, page, bytes, align)
+                        assert blk.offset == expected.offset && Block.len(blk) == Block.len(expected)
+                        if bytes > 0u64 {
+                            fill_pattern<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(mut s, blk)
+                            check_pattern<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(s, blk)
+                            blocks.push(blk)
+                            scratch_block = blk
+                            have_scratch_block = true
+                        }
+                    } else {
+                        let n: u64 = blocks.len()
+                        if n > 0u64 {
+                            let blk: Block = blocks[(inner_rnd >> 16u64) % n]
+                            check_pattern<Scratch<GrowableArena<OwnedProvider, TestStorage>>>(s, blk)
+                        }
+                    }
+                }
+                arena = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+                model_rewind(mut m, mark_segs, mark_used)
+                blocks.truncate(mark_blocks)
+                assert_arena_matches(arena, m)
+                if have_scratch_block {
+                    provide { std.test.TrapChild } {
+                        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(arena, scratch_block) })
+                    }
+                }
+                if blocks.len() > 0u64 {
+                    check_pattern<GrowableArena<OwnedProvider, TestStorage>>(arena, blocks[0u64])
+                }
+            }
+        }
+        assert_arena_matches(arena, m)
+        GrowableArena.free<OwnedProvider, TestStorage>(move arena)
+    }
+}
+
+priv fn scratch_abort_fixed_checked(move s: Scratch<FixedBump>, pre: Block) {
+    let back = Scratch.finish<FixedBump>(move s)
+    assert FixedBump.used(back) == 8u64 && FixedBump.capacity(back) == 64u64
+    let pv = FixedBump.bytes(back, pre)
+    assert pv.len() == 8u64 && pv[0u64] == 0x3Cu8 && pv[7u64] == 0xC3u8
+}
+
+priv fn run_failing_fixed_scratch(move b: FixedBump, pre: Block) -> Block fails { Error } {
+    let s = Scratch.start<FixedBump>(move b)
+    defer scratch_abort_fixed_checked(move s, pre)
+    let _ = Scratch.alloc<FixedBump>(mut s, 24u64, 1u64)?
+    Scratch.alloc<FixedBump>(mut s, 64u64, 1u64)?
+}
+
+test "scratch over growable Allocator trait and fixed scratch failure path" {
+    let a = owned_provider_with(64u64)
+    let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a)
+    let sum = must_u64(try { exercise_allocator(mut s)? })
+    assert sum == 3u64
+    let back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+    assert back.provider.alloc_calls == 1u64 && back.provider.dealloc_calls == 1u64
+    assert back.provider.total_dealloc_bytes == 64u64
+    assert GrowableArena.segments(back) == 0u64 && GrowableArena.capacity(back) == 0u64
+    assert GrowableArena.used(back) == 0u64
+    GrowableArena.free<OwnedProvider, TestStorage>(move back)
+
+    let pre_bump = FixedBump.with_capacity(64u64)
+    let pre = must_block(try { FixedBump.alloc(mut pre_bump, 8u64, 1u64)? })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut pre_bump, pre, |mut v| -> () {
+        v[0u64] = 0x3Cu8
+        v[7u64] = 0xC3u8
+    })
+    let got: Option<Error> = try {
+        let _ = run_failing_fixed_scratch(move pre_bump, pre)?
+        Option<Error>.None
+    } catch {
+        e => Option<Error>.Some(e)
+    }
+    match got {
+        .Some(e) => assert e == Error.Exhausted,
+        .None => assert false,
+    }
+}
+
+test "zero-size callback results and failures propagate with unchanged state" {
+    let full = FixedBump.with_capacity(8u64)
+    let filled = must_block(try { FixedBump.alloc(mut full, 8u64, 1u64)? })
+    assert Block.len(filled) == 8u64 && FixedBump.used(full) == 8u64
+    let full_aligns: [u64; 4] = [1u64, 2u64, 4u64, 16u64]
+    for i in 0..4u64 {
+        let z = must_block(try { FixedBump.alloc(mut full, 0u64, full_aligns[i])? })
+        assert Block.is_empty(z) && FixedBump.used(full) == 8u64
+        assert FixedBump.bytes(full, z).len() == 0u64
+    }
+    let fz = must_block(try { FixedBump.alloc(mut full, 0u64, 8u64)? })
+    assert Block.is_empty(fz) && FixedBump.used(full) == 8u64
+    assert FixedBump.bytes(full, fz).len() == 0u64
+    let fval: u64 = FixedBump.with_bytes_mut<u64, CallbackErr>(mut full, fz, |mut v| -> u64 {
+        assert v.len() == 0u64
+        9u64
+    })
+    assert fval == 9u64
+    let ffailed = try {
+        let _ = FixedBump.with_bytes_mut<u64, CallbackErr>(mut full, fz, |mut v| -> u64 {
+            assert v.len() == 0u64
+            fail CallbackErr { tag: 21u64 }
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 21u64,
+    }
+    assert ffailed && FixedBump.used(full) == 8u64 && FixedBump.capacity(full) == 8u64
+
+    let a = owned_provider_with(64u64)
+    let gz = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 0u64, 32u64)? })
+    assert Block.is_empty(gz) && GrowableArena.segments(a) == 0u64
+    let gval: u64 = GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, u64, CallbackErr>(mut a, gz, |mut v| -> u64 {
+        assert v.len() == 0u64
+        7u64
+    })
+    assert gval == 7u64
+    let gfailed = try {
+        let _ = GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, u64, CallbackErr>(mut a, gz, |mut v| -> u64 {
+            assert v.len() == 0u64
+            fail CallbackErr { tag: 22u64 }
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 22u64,
+    }
+    assert gfailed && GrowableArena.segments(a) == 0u64 && GrowableArena.used(a) == 0u64
+    assert a.provider.alloc_calls == 0u64 && a.provider.dealloc_calls == 0u64
+    let one = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 4u64, 1u64)? })
+    assert Block.len(one) == 4u64
+    let gfailed2 = try {
+        let _ = GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, u64, CallbackErr>(mut a, gz, |mut v| -> u64 {
+            assert v.len() == 0u64
+            fail CallbackErr { tag: 23u64 }
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 23u64,
+    }
+    assert gfailed2 && GrowableArena.used(a) == 4u64 && GrowableArena.segments(a) == 1u64
+    GrowableArena.free<OwnedProvider, TestStorage>(move a)
+
+    let b = FixedBump.with_capacity(16u64)
+    let s = Scratch.start<FixedBump>(move b)
+    let sz = must_scratch_alloc<FixedBump>(mut s, 0u64, 8u64)
+    assert Block.is_empty(sz)
+    let sval: u64 = Scratch.with_bytes_mut<FixedBump, u64, CallbackErr>(mut s, sz, |mut v| -> u64 {
+        assert v.len() == 0u64
+        11u64
+    })
+    assert sval == 11u64
+    let sfailed = try {
+        let _ = Scratch.with_bytes_mut<FixedBump, u64, CallbackErr>(mut s, sz, |mut v| -> u64 {
+            assert v.len() == 0u64
+            fail CallbackErr { tag: 24u64 }
+        })?
+        false
+    } catch {
+        CallbackErr { tag } => tag == 24u64,
+    }
+    assert sfailed && Scratch.bytes<FixedBump>(s, sz).len() == 0u64
+    let back = Scratch.finish<FixedBump>(move s)
+    assert FixedBump.used(back) == 0u64
+}
+
+test "growable non-power-of-two provider base alignment violation traps" {
+    let sh = new_shared_state()
+    set_violation(sh, 3u64)
+    let a = provider_with(sh, 64u64)
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64) ?? Block { offset: 0u64, len: 0u64 }
+        })
+    }
+    assert GrowableArena.segments(a) == 0u64 && GrowableArena.capacity(a) == 0u64
+    assert GrowableArena.used(a) == 0u64 && state_dealloc_calls(sh) == 0u64
+    set_violation(sh, 0u64)
+    let b = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert b.offset == 0u64 && GrowableArena.segments(a) == 1u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 1u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "growable fake declared length overflow deallocs rejected storage once" {
+    let sh = new_shared_state()
+    let a = provider_with(sh, 64u64)
+    let first = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 1u64, 1u64)? })
+    assert first.offset == 0u64 && GrowableArena.segments(a) == 1u64
+    set_violation(sh, 4u64)
+    assert_alloc_error(mut a, 70u64, 1u64, Error.TooLarge)
+    let snap = state_snapshot(sh)
+    assert snap.alloc_calls == 2u64 && snap.dealloc_calls == 1u64
+    assert snap.last_alloc_bytes == 96u64
+    assert snap.total_dealloc_bytes == std.u64.MAX - 8u64
+    assert GrowableArena.segments(a) == 1u64 && GrowableArena.capacity(a) == 64u64
+    assert GrowableArena.used(a) == 1u64
+    set_violation(sh, 0u64)
+    let retry = must_block(try { GrowableArena.alloc<TestProvider, TestStorage>(mut a, 70u64, 1u64)? })
+    assert retry.offset == 64u64 && Block.len(retry) == 70u64
+    assert GrowableArena.segments(a) == 2u64 && GrowableArena.capacity(a) == 160u64
+    assert GrowableArena.used(a) == 71u64
+    GrowableArena.free<TestProvider, TestStorage>(move a)
+    assert state_dealloc_calls(sh) == 3u64
+    std.sync.Shared.release_mutex(move sh)
+}
+
+test "Allocator trait zero-length paths and scratch trait traps" {
+    let fb = FixedBump.with_capacity(8u64)
+    let fzero = must_block(try { FixedBump.alloc(mut fb, 0u64, 8u64)? })
+    assert Allocator.bytes(fb, fzero).len() == 0u64
+    let fcalled: u64 = 0u64
+    Allocator.with_bytes_mut(mut fb, fzero, |mut v| -> () {
+        assert v.len() == 0u64
+        fcalled = 1u64
+    })
+    assert fcalled == 1u64 && FixedBump.used(fb) == 0u64 && FixedBump.capacity(fb) == 8u64
+
+    let a = owned_provider_with(32u64)
+    let gzero = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 0u64, 16u64)? })
+    assert Allocator.bytes(a, gzero).len() == 0u64
+    let gcalled: u64 = 0u64
+    Allocator.with_bytes_mut(mut a, gzero, |mut v| -> () {
+        assert v.len() == 0u64
+        gcalled = 1u64
+    })
+    assert gcalled == 1u64 && GrowableArena.segments(a) == 0u64
+    assert GrowableArena.capacity(a) == 0u64 && GrowableArena.used(a) == 0u64
+    assert a.provider.alloc_calls == 0u64 && a.provider.dealloc_calls == 0u64
+    GrowableArena.free<OwnedProvider, TestStorage>(move a)
+
+    let a2 = owned_provider_with(32u64)
+    let s = Scratch.start<GrowableArena<OwnedProvider, TestStorage>>(move a2)
+    let szero = must_scratch_alloc<GrowableArena<OwnedProvider, TestStorage>>(mut s, 0u64, 32u64)
+    assert Allocator.bytes(s, szero).len() == 0u64
+    let scalled: u64 = 0u64
+    Allocator.with_bytes_mut(mut s, szero, |mut v| -> () {
+        assert v.len() == 0u64
+        scalled = 1u64
+    })
+    assert scalled == 1u64
+    let back = Scratch.finish<GrowableArena<OwnedProvider, TestStorage>>(move s)
+    assert GrowableArena.segments(back) == 0u64 && GrowableArena.used(back) == 0u64
+    assert back.provider.alloc_calls == 0u64 && back.provider.dealloc_calls == 0u64
+    GrowableArena.free<OwnedProvider, TestStorage>(move back)
+
+    let sf = FixedBump.with_capacity(8u64)
+    let ss = Scratch.start<FixedBump>(move sf)
+    let forged = Block { offset: std.u64.MAX, len: 1u64 }
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = Allocator.bytes(ss, forged) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut ss, forged, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    let sback = Scratch.finish<FixedBump>(move ss)
+    assert FixedBump.used(sback) == 0u64
+}
+
+test "forged blocks and zero-segment growable access trap bounds_check" {
+    let fb = FixedBump.with_capacity(16u64)
+    let _ok = must_block(try { FixedBump.alloc(mut fb, 4u64, 1u64)? })
+    let high = Block { offset: std.u64.MAX, len: 1u64 }
+    let long = Block { offset: 4u64, len: std.u64.MAX }
+    let both = Block { offset: std.u64.MAX, len: std.u64.MAX }
+    let zero_out = Block { offset: std.u64.MAX, len: 0u64 }
+    assert FixedBump.bytes(fb, zero_out).len() == 0u64
+    let zres: u64 = FixedBump.with_bytes_mut<u64, CallbackErr>(mut fb, zero_out, |mut v| -> u64 {
+        assert v.len() == 0u64
+        5u64
+    })
+    assert zres == 5u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(fb, high) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(fb, long) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = FixedBump.bytes(fb, both) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            FixedBump.with_bytes_mut<(), CallbackErr>(mut fb, high, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            FixedBump.with_bytes_mut<(), CallbackErr>(mut fb, both, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut fb, high, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut fb, both, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    assert FixedBump.used(fb) == 4u64
+
+    let a = owned_provider_with(32u64)
+    let _valid = must_block(try { GrowableArena.alloc<OwnedProvider, TestStorage>(mut a, 8u64, 1u64)? })
+    assert GrowableArena.bytes(a, zero_out).len() == 0u64
+    let gzres: u64 = GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, u64, CallbackErr>(mut a, zero_out, |mut v| -> u64 {
+        assert v.len() == 0u64
+        6u64
+    })
+    assert gzres == 6u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a, high) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a, long) })
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(a, both) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, (), CallbackErr>(mut a, high, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, (), CallbackErr>(mut a, both, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut a, high, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut a, both, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    GrowableArena.free<OwnedProvider, TestStorage>(move a)
+
+    let empty = owned_provider_with(32u64)
+    let plain = Block { offset: 0u64, len: 1u64 }
+    assert GrowableArena.bytes(empty, zero_out).len() == 0u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () { let _ = GrowableArena.bytes(empty, plain) })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            GrowableArena.with_bytes_mut<OwnedProvider, TestStorage, (), CallbackErr>(mut empty, plain, |mut v| -> () { v[0u64] = 1u8 })
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            Allocator.with_bytes_mut(mut empty, plain, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    assert GrowableArena.segments(empty) == 0u64 && empty.provider.alloc_calls == 0u64
+    GrowableArena.free<OwnedProvider, TestStorage>(move empty)
+}

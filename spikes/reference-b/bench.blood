@@ -1,0 +1,235 @@
+namespace ballocator;
+
+priv struct BenchProvider {}
+
+impl Backing<std.bytes.Bytes> for BenchProvider {
+    fn alloc(mut b: BenchProvider, bytes: u64, align: u64) -> std.bytes.Bytes fails { Error } {
+        std.bytes.Bytes.zeroed(bytes)
+    }
+    fn dealloc(mut b: BenchProvider, move segment: std.bytes.Bytes) {
+        let _: u64 = std.bytes.Bytes.len(segment)
+    }
+}
+
+priv fn bench_empty_block() -> Block {
+    Block { offset: 0u64, len: 0u64 }
+}
+
+priv fn bench_alloc_or_empty(mut a: GrowableArena<BenchProvider, std.bytes.Bytes>, bytes: u64, align: u64) -> Block {
+    GrowableArena.alloc<BenchProvider, std.bytes.Bytes>(mut a, bytes, align) ?? bench_empty_block()
+}
+
+priv fn bench_scratch_alloc_or_empty(mut s: Scratch<GrowableArena<BenchProvider, std.bytes.Bytes>>, bytes: u64, align: u64) -> Block {
+    Scratch.alloc<GrowableArena<BenchProvider, std.bytes.Bytes>>(mut s, bytes, align) ?? bench_empty_block()
+}
+
+pub fn bench_virtual_offset_lookup(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 64u64)
+    let blocks = Vec.new<Block>()
+    for _i in 0..8u64 {
+        let blk = bench_alloc_or_empty(mut arena, 64u64, 1u64)
+        blocks.push(blk)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        for j in 0..256u64 {
+            let idx: u64 = j & 7u64
+            let blk: Block = blocks[idx]
+            let v: [u8] = GrowableArena.bytes(arena, blk)
+            acc = acc + v[0u64].to_u64()
+        }
+    }
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    acc + 1u64
+}
+
+pub fn bench_growable_alloc_batch(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 65536u64)
+    let _seed = bench_alloc_or_empty(mut arena, 32u64, 8u64)
+    GrowableArena.reset<BenchProvider, std.bytes.Bytes>(mut arena)
+    let acc: u64 = 0u64
+    while b.step() {
+        GrowableArena.reset<BenchProvider, std.bytes.Bytes>(mut arena)
+        for i in 0..1000u64 {
+            let blk = bench_alloc_or_empty(mut arena, 32u64, 8u64)
+            acc = acc + blk.offset + i
+        }
+    }
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    std.u64.black_box(acc)
+}
+
+pub fn bench_fixed_bump_alloc_batch(mut b: std.perf.Bencher) -> u64 {
+    let bump = FixedBump.with_capacity(65536u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        FixedBump.reset(mut bump)
+        for i in 0..1000u64 {
+            let blk = FixedBump.alloc(mut bump, 32u64, 8u64) ?? bench_empty_block()
+            acc = acc + blk.offset + i
+        }
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_fixed_with_bytes_mut_256(mut b: std.perf.Bencher) -> u64 {
+    let bump = FixedBump.with_capacity(4096u64)
+    let blk = FixedBump.alloc(mut bump, 256u64, 8u64) ?? bench_empty_block()
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = FixedBump.with_bytes_mut<u64, std.Malformed>(mut bump, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[255u64] = std.u8.wrapping_add(v[255u64], 2u8)
+            v[0u64].to_u64() + v[255u64].to_u64()
+        })
+        acc = acc + r
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_growable_with_bytes_mut_256(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 4096u64)
+    let blk = bench_alloc_or_empty(mut arena, 256u64, 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = GrowableArena.with_bytes_mut<BenchProvider, std.bytes.Bytes, u64, std.Malformed>(mut arena, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[255u64] = std.u8.wrapping_add(v[255u64], 2u8)
+            v[0u64].to_u64() + v[255u64].to_u64()
+        })
+        acc = acc + r
+    }
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    std.u64.black_box(acc)
+}
+
+pub fn bench_scratch_with_bytes_mut_256(mut b: std.perf.Bencher) -> u64 {
+    let parent = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 4096u64)
+    let s = Scratch.start<GrowableArena<BenchProvider, std.bytes.Bytes>>(move parent)
+    let blk = bench_scratch_alloc_or_empty(mut s, 256u64, 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = Scratch.with_bytes_mut<GrowableArena<BenchProvider, std.bytes.Bytes>, u64, std.Malformed>(mut s, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[255u64] = std.u8.wrapping_add(v[255u64], 2u8)
+            v[0u64].to_u64() + v[255u64].to_u64()
+        })
+        acc = acc + r
+    }
+    let back = Scratch.finish<GrowableArena<BenchProvider, std.bytes.Bytes>>(move s)
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move back)
+    std.u64.black_box(acc)
+}
+
+pub fn bench_fixed_with_bytes_mut_16384(mut b: std.perf.Bencher) -> u64 {
+    let bump = FixedBump.with_capacity(32768u64)
+    let blk = FixedBump.alloc(mut bump, 16384u64, 8u64) ?? bench_empty_block()
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = FixedBump.with_bytes_mut<u64, std.Malformed>(mut bump, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[16383u64] = std.u8.wrapping_add(v[16383u64], 2u8)
+            v[0u64].to_u64() + v[16383u64].to_u64()
+        })
+        acc = acc + r
+    }
+    std.u64.black_box(acc)
+}
+
+pub fn bench_growable_with_bytes_mut_16384(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 65536u64)
+    let blk = bench_alloc_or_empty(mut arena, 16384u64, 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = GrowableArena.with_bytes_mut<BenchProvider, std.bytes.Bytes, u64, std.Malformed>(mut arena, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[16383u64] = std.u8.wrapping_add(v[16383u64], 2u8)
+            v[0u64].to_u64() + v[16383u64].to_u64()
+        })
+        acc = acc + r
+    }
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    std.u64.black_box(acc)
+}
+
+pub fn bench_scratch_with_bytes_mut_16384(mut b: std.perf.Bencher) -> u64 {
+    let parent = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 65536u64)
+    let s = Scratch.start<GrowableArena<BenchProvider, std.bytes.Bytes>>(move parent)
+    let blk = bench_scratch_alloc_or_empty(mut s, 16384u64, 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r: u64 = Scratch.with_bytes_mut<GrowableArena<BenchProvider, std.bytes.Bytes>, u64, std.Malformed>(mut s, blk, |mut v| -> u64 {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[16383u64] = std.u8.wrapping_add(v[16383u64], 2u8)
+            v[0u64].to_u64() + v[16383u64].to_u64()
+        })
+        acc = acc + r
+    }
+    let back = Scratch.finish<GrowableArena<BenchProvider, std.bytes.Bytes>>(move s)
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move back)
+    std.u64.black_box(acc)
+}
+
+pub fn bench_growable_allocator_with_bytes_mut_256(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 4096u64)
+    let blk = bench_alloc_or_empty(mut arena, 256u64, 8u64)
+    while b.step() {
+        Allocator.with_bytes_mut(mut arena, blk, |mut v| -> () {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[255u64] = std.u8.wrapping_add(v[255u64], 2u8)
+        })
+    }
+    let out: [u8] = Allocator.bytes(arena, blk)
+    let result: u64 = out[0u64].to_u64() + out[255u64].to_u64()
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    std.u64.black_box(result)
+}
+
+pub fn bench_growable_allocator_with_bytes_mut_16384(mut b: std.perf.Bencher) -> u64 {
+    let arena = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 65536u64)
+    let blk = bench_alloc_or_empty(mut arena, 16384u64, 8u64)
+    while b.step() {
+        Allocator.with_bytes_mut(mut arena, blk, |mut v| -> () {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[16383u64] = std.u8.wrapping_add(v[16383u64], 2u8)
+        })
+    }
+    let out: [u8] = Allocator.bytes(arena, blk)
+    let result: u64 = out[0u64].to_u64() + out[16383u64].to_u64()
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move arena)
+    std.u64.black_box(result)
+}
+
+pub fn bench_scratch_allocator_with_bytes_mut_256(mut b: std.perf.Bencher) -> u64 {
+    let parent = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 4096u64)
+    let s = Scratch.start<GrowableArena<BenchProvider, std.bytes.Bytes>>(move parent)
+    let blk = bench_scratch_alloc_or_empty(mut s, 256u64, 8u64)
+    while b.step() {
+        Allocator.with_bytes_mut(mut s, blk, |mut v| -> () {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[255u64] = std.u8.wrapping_add(v[255u64], 2u8)
+        })
+    }
+    let out: [u8] = Allocator.bytes(s, blk)
+    let result: u64 = out[0u64].to_u64() + out[255u64].to_u64()
+    let back = Scratch.finish<GrowableArena<BenchProvider, std.bytes.Bytes>>(move s)
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move back)
+    std.u64.black_box(result)
+}
+
+pub fn bench_scratch_allocator_with_bytes_mut_16384(mut b: std.perf.Bencher) -> u64 {
+    let parent = GrowableArena.with_provider_page<BenchProvider, std.bytes.Bytes>(BenchProvider {}, 65536u64)
+    let s = Scratch.start<GrowableArena<BenchProvider, std.bytes.Bytes>>(move parent)
+    let blk = bench_scratch_alloc_or_empty(mut s, 16384u64, 8u64)
+    while b.step() {
+        Allocator.with_bytes_mut(mut s, blk, |mut v| -> () {
+            v[0u64] = std.u8.wrapping_add(v[0u64], 1u8)
+            v[16383u64] = std.u8.wrapping_add(v[16383u64], 2u8)
+        })
+    }
+    let out: [u8] = Allocator.bytes(s, blk)
+    let result: u64 = out[0u64].to_u64() + out[16383u64].to_u64()
+    let back = Scratch.finish<GrowableArena<BenchProvider, std.bytes.Bytes>>(move s)
+    GrowableArena.free<BenchProvider, std.bytes.Bytes>(move back)
+    std.u64.black_box(result)
+}

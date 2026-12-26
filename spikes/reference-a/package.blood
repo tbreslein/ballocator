@@ -1,0 +1,5 @@
+Package {
+    name: "ballocator-reference-a"
+    version: "0.0.1"
+    ffi: Ffi {}
+}

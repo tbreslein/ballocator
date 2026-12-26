@@ -1,0 +1,510 @@
+namespace ballocator;
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Exhausted,
+    OutOfMemory,
+    InvalidAlignment,
+    UnsupportedAlignment,
+    TooLarge,
+}
+
+@derive(Copy)
+pub struct Block {
+    priv offset: u64,
+    priv len: u64,
+}
+
+pub fn Block.len(b: Block) -> u64 { b.len }
+
+pub fn Block.is_empty(b: Block) -> bool { b.len == 0u64 }
+
+pub trait Storage {
+    fn len(s: Self) -> u64;
+    fn base_align(s: Self) -> u64;
+    fn view_of(s: Self) -> [u8];
+    fn view_of_mut(mut s: Self) -> [u8];
+    // Blood 0.0.22 trait results are read-only views, so generic mutable access
+    // is exposed as a unit callback (see README deviation).
+    fn with_view_mut(mut s: Self, f: |mut [u8]| -> ());
+}
+
+pub trait Backing<S> {
+    fn alloc(mut b: Self, bytes: u64, align: u64) -> S fails { Error };
+    fn dealloc(mut b: Self, move segment: S);
+}
+
+pub trait Allocator {
+    fn alloc(mut a: Self, bytes: u64, align: u64) -> Block fails { Error };
+    fn bytes(a: Self, block: Block) -> [u8];
+    // Generic fallible callbacks cannot be trait methods in Blood 0.0.22.
+    fn with_bytes_mut(mut a: Self, block: Block, f: |mut [u8]| -> ());
+}
+
+impl Storage for std.bytes.Bytes {
+    fn len(s: std.bytes.Bytes) -> u64 { std.bytes.Bytes.len(s) }
+    fn base_align(_s: std.bytes.Bytes) -> u64 { 16u64 }
+    fn view_of(s: std.bytes.Bytes) -> [u8] { std.bytes.Bytes.view_of(s) }
+    fn view_of_mut(mut s: std.bytes.Bytes) -> [u8] {
+        let n: u64 = std.bytes.Bytes.len(s)
+        std.bytes.Bytes.slice_mut(mut s, 0u64, n)
+    }
+    fn with_view_mut(mut s: std.bytes.Bytes, f: |mut [u8]| -> ()) {
+        let n: u64 = std.bytes.Bytes.len(s)
+        let view: [u8] = std.bytes.Bytes.slice_mut(mut s, 0u64, n)
+        f(mut view)
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool { n != 0u64 && (n & (n - 1u64)) == 0u64 }
+
+priv fn check_alignment(s: std.bytes.Bytes, align: u64) -> () fails { Error } {
+    if !is_power_of_two(align) { fail Error.InvalidAlignment };
+    if align > Storage.base_align(s) { fail Error.UnsupportedAlignment };
+}
+
+priv fn aligned_start(used: u64, align: u64) -> u64 fails { Error } {
+    let rem: u64 = used & (align - 1u64)
+    let pad: u64 = if rem == 0u64 { 0u64 } else { align - rem }
+    if used > std.u64.MAX - pad { fail Error.TooLarge }
+    used + pad
+}
+
+// No public explicit `trap` primitive exists in Blood 0.0.22 for library code.
+// Indexing an empty slice is a deliberate `bounds_check` trap (pinned by tests).
+priv fn trap_block_bounds() {
+    let empty: [u8; 0] = []
+    let i: u64 = 0u64
+    let _ = empty[i]
+}
+
+// Validate a block against the live used extent without wrapping arithmetic and
+// return its [start, end) range. Zero-length blocks bypass the check as (0, 0).
+priv fn live_range(used: u64, block: Block) -> (u64, u64) {
+    if block.len == 0u64 { return (0u64, 0u64) }
+    if block.offset > used || block.len > used - block.offset {
+        trap_block_bounds()
+    };
+    (block.offset, block.offset + block.len)
+}
+
+// Private linear guard pattern (same shape as std.arena.SlabArena's guard):
+// a linear field makes the owning resource linear even without `linear struct`.
+priv linear struct Guard {
+    priv token: u8,
+}
+
+priv fn Guard.new() -> Guard {
+    Guard { token: 0u8 }
+}
+
+priv fn Guard.release(move g: Guard) {
+    let Guard { token: _ } = move g
+}
+
+pub struct FixedBump {
+    priv storage: std.bytes.Bytes,
+    priv used: u64,
+}
+
+pub fn FixedBump.with_capacity(bytes: u64) -> FixedBump {
+    FixedBump { storage: std.bytes.Bytes.zeroed(bytes), used: 0u64 }
+}
+
+pub fn FixedBump.from_bytes(move bytes: std.bytes.Bytes) -> FixedBump {
+    FixedBump { storage: move bytes, used: 0u64 }
+}
+
+pub fn FixedBump.alloc(mut b: FixedBump, bytes: u64, align: u64) -> Block fails { Error } {
+    check_alignment(b.storage, align)?
+    if bytes == 0u64 { return Block { offset: 0u64, len: 0u64 } }
+    let cap: u64 = b.storage.len()
+    let start: u64 = aligned_start(b.used, align)?
+    if start > cap || bytes > cap - start { fail Error.Exhausted }
+    b.used = start + bytes
+    Block { offset: start, len: bytes }
+}
+
+pub fn FixedBump.bytes(b: FixedBump, block: Block) -> [u8] {
+    let (lo, hi) = live_range(b.used, block)
+    b.storage.view_of()[lo..hi]
+}
+
+pub fn FixedBump.with_bytes_mut<R, E>(mut b: FixedBump, block: Block, f: |mut [u8]| -> R fails E) -> R fails E {
+    let (lo, hi) = live_range(b.used, block)
+    let view: [u8] = std.bytes.Bytes.slice_mut(mut b.storage, lo, hi)
+    f(mut view)?
+}
+
+pub fn FixedBump.reset(mut b: FixedBump) -> () {
+    b.used = 0u64
+}
+
+pub fn FixedBump.used(b: FixedBump) -> u64 { b.used }
+
+pub fn FixedBump.capacity(b: FixedBump) -> u64 { b.storage.len() }
+
+pub fn FixedBump.remaining(b: FixedBump) -> u64 {
+    let cap: u64 = b.storage.len()
+    cap - b.used
+}
+
+impl Allocator for FixedBump {
+    fn alloc(mut a: FixedBump, bytes: u64, align: u64) -> Block fails { Error } {
+        FixedBump.alloc(mut a, bytes, align)?
+    }
+    fn bytes(a: FixedBump, block: Block) -> [u8] {
+        FixedBump.bytes(a, block)
+    }
+    fn with_bytes_mut(mut a: FixedBump, block: Block, f: |mut [u8]| -> ()) {
+        let _: () = FixedBump.with_bytes_mut<(), std.Malformed>(mut a, block, |mut view| -> () { f(mut view) });
+    }
+}
+
+// Opaque copyable checkpoint token. Fields stay private and only
+// `scratch_mark` produces valid marks for its own parent.
+@derive(Copy)
+pub struct Mark {
+    priv segments: u64,
+    priv used: u64,
+}
+
+// Sealing token: the trait requires a method naming this private type, which
+// other packages cannot write, while the meaningful ops stay private too.
+priv struct ScratchSeal {
+    priv token: u8,
+}
+
+// Sealed checkpoint/rewind protocol. Sealing comes from the private
+// `ScratchSeal` token parameter on a required method (private ops alone do not
+// stop external `fn` implementations); impls in this package write plain `fn`.
+pub trait Scratchable {
+    priv fn scratch_mark(s: Self) -> Mark;
+    priv fn scratch_rewind(mut s: Self, mark: Mark);
+    priv fn scratch_seal(_s: ScratchSeal);
+}
+
+impl Scratchable for FixedBump {
+    fn scratch_mark(s: FixedBump) -> Mark {
+        Mark { segments: 0u64, used: s.used }
+    }
+    fn scratch_rewind(mut s: FixedBump, mark: Mark) {
+        s.used = mark.used
+    }
+    fn scratch_seal(_s: ScratchSeal) {}
+}
+
+priv struct SegmentEntry<S> {
+    priv storage: S,
+    priv vbase: u64,
+    priv cap: u64,
+    priv used: u64,
+}
+
+pub struct GrowableArena<B, S> {
+    priv provider: B,
+    priv segments: Vec<SegmentEntry<S>>,
+    priv page_bytes: u64,
+    priv guard: Guard,
+}
+
+const DEFAULT_PAGE: u64 = 4096u64;
+
+pub fn GrowableArena.with_provider<B: Backing<S>, S: Storage>(move provider: B) -> GrowableArena<B, S> {
+    GrowableArena.with_provider_page<B, S>(move provider, DEFAULT_PAGE)
+}
+
+pub fn GrowableArena.with_provider_page<B: Backing<S>, S: Storage>(move provider: B, page_bytes: u64) -> GrowableArena<B, S> requires page_bytes > 0u64 {
+    GrowableArena {
+        provider: move provider,
+        segments: Vec.new<SegmentEntry<S>>(),
+        page_bytes: page_bytes,
+        guard: Guard.new(),
+    }
+}
+
+priv fn grow_capacity(c: u64) -> u64 fails { Error } {
+    let half: u64 = c / 2u64 + (c & 1u64)
+    if c > std.u64.MAX - half { fail Error.TooLarge }
+    c + half
+}
+
+priv fn locate_block<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>, block: Block) -> (u64, u64) {
+    let count: u64 = a.segments.len()
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let base: u64 = a.segments[mid].vbase
+        if base <= block.offset {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { trap_block_bounds() }
+    let idx: u64 = lo - 1u64
+    let base: u64 = a.segments[idx].vbase
+    let used: u64 = a.segments[idx].used
+    let local: u64 = block.offset - base
+    if local > used || block.len > used - local {
+        trap_block_bounds()
+    }
+    (idx, local)
+}
+
+// Copy-for-callback scaffolding is duplicated in GrowableArena/Scratch because
+// Blood 0.0.22 trait ops cannot forward generic/fallible callback results.
+priv fn temp_copy_from(src: [u8]) -> std.bytes.Bytes {
+    let n: u64 = src.len()
+    let tmp = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = tmp.slice_mut(0u64, n)
+    let _: u64 = std.slice.copy_bytes(mut dst, src)
+    tmp
+}
+
+priv fn growable_write_back<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>, seg_index: u64, local: u64, src: [u8]) {
+    let hi: u64 = local + src.len()
+    Storage.with_view_mut(mut a.segments[seg_index].storage, |mut whole| -> () {
+        let _: u64 = std.slice.copy_bytes(mut whole[local..hi], src)
+    })
+}
+
+priv fn dealloc_segments_above<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>, keep: u64) {
+    while a.segments.len() > keep {
+        match a.segments.try_pop() {
+            .Some(entry) => {
+                let SegmentEntry { storage: storage, vbase: _, cap: _, used: _ } = move entry
+                a.provider.dealloc(move storage)
+            },
+            .None => { break },
+        }
+    }
+}
+
+pub fn GrowableArena.alloc<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>, bytes: u64, align: u64) -> Block fails { Error } {
+    if !is_power_of_two(align) { fail Error.InvalidAlignment }
+    if bytes == 0u64 { return Block { offset: 0u64, len: 0u64 } }
+
+    let count: u64 = a.segments.len()
+    if count > 0u64 {
+        let idx: u64 = count - 1u64
+        let base_align: u64 = Storage.base_align(a.segments[idx].storage)
+        if align <= base_align {
+            let used: u64 = a.segments[idx].used
+            let cap: u64 = a.segments[idx].cap
+            let start: u64 = aligned_start(used, align)?
+            if start <= cap && bytes <= cap - start {
+                let vbase: u64 = a.segments[idx].vbase
+                if vbase > std.u64.MAX - start { fail Error.TooLarge }
+                let offset: u64 = vbase + start
+                a.segments[idx].used = start + bytes
+                return Block { offset: offset, len: bytes }
+            }
+        }
+    }
+
+    let target: u64 = if count == 0u64 {
+        a.page_bytes
+    } else {
+        let last: u64 = count - 1u64
+        grow_capacity(a.segments[last].cap)?
+    }
+    while target < bytes {
+        target = grow_capacity(target)?
+    }
+
+    let vbase: u64 = if count == 0u64 {
+        0u64
+    } else {
+        let last: u64 = count - 1u64
+        let prev_base: u64 = a.segments[last].vbase
+        let prev_cap: u64 = a.segments[last].cap
+        if prev_base > std.u64.MAX - prev_cap { fail Error.TooLarge }
+        prev_base + prev_cap
+    }
+    if vbase > std.u64.MAX - target { fail Error.TooLarge }
+
+    let storage: S = a.provider.alloc(target, align)?
+    let actual_len: u64 = Storage.len(storage)
+    let actual_align: u64 = Storage.base_align(storage)
+    if actual_len < target || actual_align < align || !is_power_of_two(actual_align) {
+        trap_block_bounds()
+    }
+    if vbase > std.u64.MAX - actual_len {
+        a.provider.dealloc(move storage)
+        fail Error.TooLarge
+    }
+    a.segments.push(SegmentEntry { storage: move storage, vbase: vbase, cap: actual_len, used: bytes })
+    Block { offset: vbase, len: bytes }
+}
+
+pub fn GrowableArena.bytes<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>, block: Block) -> [u8] {
+    if block.len == 0u64 {
+        return b""
+    }
+    let (idx, local) = locate_block(a, block)
+    let hi: u64 = local + block.len
+    Storage.view_of(a.segments[idx].storage)[local..hi]
+}
+
+pub fn GrowableArena.with_bytes_mut<B: Backing<S>, S: Storage, R, E>(mut a: GrowableArena<B, S>, block: Block, f: |mut [u8]| -> R fails E) -> R fails E {
+    if block.len == 0u64 {
+        let empty = std.bytes.Bytes.new()
+        let view: [u8] = empty.slice_mut(0u64, 0u64)
+        return f(mut view)?
+    }
+    let (idx, local) = locate_block(a, block)
+    let n: u64 = block.len
+    let src: [u8] = Storage.view_of(a.segments[idx].storage)
+    let scratch = temp_copy_from(src[local..local + n])
+    defer growable_write_back<B, S>(mut a, idx, local, scratch.view_of())
+    let view: [u8] = scratch.slice_mut(0u64, n)
+    f(mut view)?
+}
+
+pub fn GrowableArena.reset<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>) -> () {
+    let count: u64 = a.segments.len()
+    if count == 0u64 { return }
+    let newest: SegmentEntry<S> = match a.segments.try_pop() {
+        .Some(entry) => entry,
+        .None => return,
+    }
+    dealloc_segments_above<B, S>(mut a, 0u64)
+    let retained = move newest
+    retained.vbase = 0u64
+    retained.used = 0u64
+    a.segments.push(move retained)
+}
+
+pub fn GrowableArena.free<B: Backing<S>, S: Storage>(move a: GrowableArena<B, S>) -> () {
+    dealloc_segments_above<B, S>(mut a, 0u64)
+    let GrowableArena { provider: _, segments: _, page_bytes: _, guard: guard } = move a
+    Guard.release(move guard)
+}
+
+pub fn GrowableArena.segments<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>) -> u64 {
+    a.segments.len()
+}
+
+pub fn GrowableArena.capacity<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..a.segments.len() {
+        total = total + a.segments[i].cap
+    }
+    total
+}
+
+pub fn GrowableArena.used<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..a.segments.len() {
+        total = total + a.segments[i].used
+    }
+    total
+}
+
+impl<B: Backing<S>, S: Storage> Allocator for GrowableArena<B, S> {
+    fn alloc(mut a: GrowableArena<B, S>, bytes: u64, align: u64) -> Block fails { Error } {
+        GrowableArena.alloc<B, S>(mut a, bytes, align)?
+    }
+    fn bytes(a: GrowableArena<B, S>, block: Block) -> [u8] {
+        GrowableArena.bytes<B, S>(a, block)
+    }
+    fn with_bytes_mut(mut a: GrowableArena<B, S>, block: Block, f: |mut [u8]| -> ()) {
+        if block.len == 0u64 {
+            let empty = std.bytes.Bytes.new()
+            let view: [u8] = empty.slice_mut(0u64, 0u64)
+            f(mut view)
+            return
+        }
+        let (idx, local) = locate_block(a, block)
+        let hi: u64 = local + block.len
+        Storage.with_view_mut(mut a.segments[idx].storage, |mut whole| -> () {
+            f(mut whole[local..hi])
+        })
+    }
+}
+
+impl<B: Backing<S>, S: Storage> Scratchable for GrowableArena<B, S> {
+    fn scratch_mark(a: GrowableArena<B, S>) -> Mark {
+        let count: u64 = a.segments.len()
+        let used: u64 = if count == 0u64 { 0u64 } else { a.segments[count - 1u64].used }
+        Mark { segments: count, used: used }
+    }
+    fn scratch_rewind(mut a: GrowableArena<B, S>, mark: Mark) {
+        dealloc_segments_above<B, S>(mut a, mark.segments)
+        if mark.segments > 0u64 {
+            let last: u64 = mark.segments - 1u64
+            a.segments[last].used = mark.used
+        }
+    }
+    fn scratch_seal(_s: ScratchSeal) {}
+}
+
+pub struct Scratch<A> {
+    priv parent: A,
+    priv mark: Mark,
+    priv guard: Guard,
+}
+
+pub fn Scratch.start<A: Scratchable + ?Discard>(move parent: A) -> Scratch<A> {
+    let mark: Mark = Scratchable.scratch_mark(parent)
+    Scratch { parent: move parent, mark: mark, guard: Guard.new() }
+}
+
+pub fn Scratch.finish<A: Scratchable + ?Discard>(move s: Scratch<A>) -> A {
+    let Scratch { parent: inner, mark: mark, guard: guard } = move s
+    Scratchable.scratch_rewind(mut inner, mark)
+    Guard.release(move guard)
+    inner
+}
+
+pub fn Scratch.alloc<A: Allocator + ?Discard>(mut s: Scratch<A>, bytes: u64, align: u64) -> Block fails { Error } {
+    Allocator.alloc(mut s.parent, bytes, align)?
+}
+
+pub fn Scratch.bytes<A: Allocator + ?Discard>(s: Scratch<A>, block: Block) -> [u8] {
+    Allocator.bytes(s.parent, block)
+}
+
+priv fn scratch_write_back<A: Allocator + ?Discard>(mut a: A, block: Block, src: [u8]) {
+    Allocator.with_bytes_mut(mut a, block, |mut dst| -> () {
+        let _: u64 = std.slice.copy_bytes(mut dst, src)
+    })
+}
+
+pub fn Scratch.with_bytes_mut<A: Allocator + ?Discard, R, E>(mut s: Scratch<A>, block: Block, f: |mut [u8]| -> R fails E) -> R fails E {
+    if block.len == 0u64 {
+        let empty = std.bytes.Bytes.new()
+        let view: [u8] = empty.slice_mut(0u64, 0u64)
+        return f(mut view)?
+    }
+    let n: u64 = block.len
+    let src: [u8] = Allocator.bytes(s.parent, block)
+    let scratch = temp_copy_from(src)
+    defer scratch_write_back<A>(mut s.parent, block, scratch.view_of())
+    let view: [u8] = scratch.slice_mut(0u64, n)
+    f(mut view)?
+}
+
+impl<A: Scratchable + ?Discard> Scratchable for Scratch<A> {
+    fn scratch_mark(s: Scratch<A>) -> Mark {
+        Scratchable.scratch_mark(s.parent)
+    }
+    fn scratch_rewind(mut s: Scratch<A>, mark: Mark) {
+        Scratchable.scratch_rewind(mut s.parent, mark)
+    }
+    fn scratch_seal(_s: ScratchSeal) {}
+}
+
+impl<A: Allocator + ?Discard> Allocator for Scratch<A> {
+    fn alloc(mut a: Scratch<A>, bytes: u64, align: u64) -> Block fails { Error } {
+        Scratch.alloc<A>(mut a, bytes, align)?
+    }
+    fn bytes(a: Scratch<A>, block: Block) -> [u8] {
+        Scratch.bytes<A>(a, block)
+    }
+    fn with_bytes_mut(mut a: Scratch<A>, block: Block, f: |mut [u8]| -> ()) {
+        Allocator.with_bytes_mut(mut a.parent, block, f)
+    }
+}

@@ -1,0 +1,130 @@
+namespace ballocator;
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Exhausted,
+    OutOfMemory,
+    InvalidAlignment,
+    UnsupportedAlignment,
+    TooLarge,
+}
+
+@derive(Copy)
+pub struct Block {
+    priv offset: u64,
+    priv len: u64,
+}
+
+pub fn Block.len(b: Block) -> u64 { b.len }
+
+pub fn Block.is_empty(b: Block) -> bool { b.len == 0u64 }
+
+pub trait Storage {
+    fn len(s: Self) -> u64;
+    fn base_align(s: Self) -> u64;
+    fn view_of(s: Self) -> [u8];
+    fn view_of_mut(mut s: Self) -> [u8];
+}
+
+pub trait Allocator {
+    fn alloc(mut a: Self, bytes: u64, align: u64) -> Block fails { Error };
+    fn bytes(a: Self, block: Block) -> [u8];
+    fn with_bytes_mut(mut a: Self, block: Block, f: |mut [u8]| -> ());
+}
+
+impl Storage for std.bytes.Bytes {
+    fn len(s: std.bytes.Bytes) -> u64 { std.bytes.Bytes.len(s) }
+    fn base_align(_s: std.bytes.Bytes) -> u64 { 16u64 }
+    fn view_of(s: std.bytes.Bytes) -> [u8] { std.bytes.Bytes.view_of(s) }
+    fn view_of_mut(mut s: std.bytes.Bytes) -> [u8] {
+        let n: u64 = std.bytes.Bytes.len(s)
+        std.bytes.Bytes.slice_mut(mut s, 0u64, n)
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool { n != 0u64 && (n & (n - 1u64)) == 0u64 }
+
+priv fn check_alignment(s: std.bytes.Bytes, align: u64) -> () fails { Error } {
+    if !is_power_of_two(align) { fail Error.InvalidAlignment };
+    if align > Storage.base_align(s) { fail Error.UnsupportedAlignment };
+}
+
+// No public explicit `trap` primitive exists in Blood 0.0.22 for library code.
+// Indexing an empty slice is a deliberate `bounds_check` trap (pinned by tests).
+priv fn trap_block_bounds() {
+    let empty: [u8; 0] = []
+    let i: u64 = 0u64
+    let _ = empty[i]
+}
+
+// Validate a block against the live used extent without wrapping arithmetic and
+// return its [start, end) range. Zero-length blocks bypass the check as (0, 0).
+priv fn live_range(used: u64, block: Block) -> (u64, u64) {
+    if block.len == 0u64 { return (0u64, 0u64) }
+    if block.offset > used || block.len > used - block.offset {
+        trap_block_bounds()
+    };
+    (block.offset, block.offset + block.len)
+}
+
+pub struct FixedBump {
+    priv storage: std.bytes.Bytes,
+    priv used: u64,
+}
+
+pub fn FixedBump.with_capacity(bytes: u64) -> FixedBump {
+    FixedBump { storage: std.bytes.Bytes.zeroed(bytes), used: 0u64 }
+}
+
+pub fn FixedBump.from_bytes(move bytes: std.bytes.Bytes) -> FixedBump {
+    FixedBump { storage: move bytes, used: 0u64 }
+}
+
+pub fn FixedBump.alloc(mut b: FixedBump, bytes: u64, align: u64) -> Block fails { Error } {
+    check_alignment(b.storage, align)?
+    if bytes == 0u64 { return Block { offset: 0u64, len: 0u64 } }
+    let cap: u64 = b.storage.len()
+    let rem: u64 = b.used & (align - 1u64)
+    let pad: u64 = if rem == 0u64 { 0u64 } else { align - rem }
+    if b.used > std.u64.MAX - pad { fail Error.TooLarge }
+    let start: u64 = b.used + pad
+    if start > cap || bytes > cap - start { fail Error.Exhausted }
+    b.used = start + bytes
+    Block { offset: start, len: bytes }
+}
+
+pub fn FixedBump.bytes(b: FixedBump, block: Block) -> [u8] {
+    let (lo, hi) = live_range(b.used, block)
+    b.storage.view_of()[lo..hi]
+}
+
+pub fn FixedBump.with_bytes_mut<R, E>(mut b: FixedBump, block: Block, f: |mut [u8]| -> R fails E) -> R fails E {
+    let (lo, hi) = live_range(b.used, block)
+    let view: [u8] = std.bytes.Bytes.slice_mut(mut b.storage, lo, hi)
+    f(mut view)?
+}
+
+pub fn FixedBump.reset(mut b: FixedBump) -> () {
+    b.used = 0u64
+}
+
+pub fn FixedBump.used(b: FixedBump) -> u64 { b.used }
+
+pub fn FixedBump.capacity(b: FixedBump) -> u64 { b.storage.len() }
+
+pub fn FixedBump.remaining(b: FixedBump) -> u64 {
+    let cap: u64 = b.storage.len()
+    cap - b.used
+}
+
+impl Allocator for FixedBump {
+    fn alloc(mut a: FixedBump, bytes: u64, align: u64) -> Block fails { Error } {
+        FixedBump.alloc(mut a, bytes, align)?
+    }
+    fn bytes(a: FixedBump, block: Block) -> [u8] {
+        FixedBump.bytes(a, block)
+    }
+    fn with_bytes_mut(mut a: FixedBump, block: Block, f: |mut [u8]| -> ()) {
+        let _: () = FixedBump.with_bytes_mut<(), std.Malformed>(mut a, block, |mut view| -> () { f(mut view) });
+    }
+}

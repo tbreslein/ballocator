@@ -1,0 +1,461 @@
+namespace ballocator;
+
+@derive(Copy, Eq, Show)
+priv struct CallbackErr {
+    tag: u64,
+}
+
+// Test-local probe: a linear Allocator implementor pins the ?Discard bound on
+// generic helpers. Not public API.
+priv linear struct LinearAlloc {
+    priv inner: FixedBump,
+}
+
+priv fn LinearAlloc.with_capacity(bytes: u64) -> LinearAlloc {
+    LinearAlloc { inner: FixedBump.with_capacity(bytes) }
+}
+
+priv fn LinearAlloc.new() -> LinearAlloc {
+    LinearAlloc.with_capacity(64u64)
+}
+
+priv fn LinearAlloc.used(a: LinearAlloc) -> u64 {
+    FixedBump.used(a.inner)
+}
+
+priv fn LinearAlloc.release(move a: LinearAlloc) {
+    let LinearAlloc { inner: _ } = move a
+}
+
+impl Allocator for LinearAlloc {
+    fn alloc(mut a: LinearAlloc, bytes: u64, align: u64) -> Block fails { Error } {
+        FixedBump.alloc(mut a.inner, bytes, align)?
+    }
+    fn bytes(a: LinearAlloc, block: Block) -> [u8] {
+        FixedBump.bytes(a.inner, block)
+    }
+    fn with_bytes_mut(mut a: LinearAlloc, block: Block, f: |mut [u8]| -> ()) {
+        Allocator.with_bytes_mut(mut a.inner, block, f)
+    }
+}
+
+// Test-local probe for the Step 2 storage-mutability decision; not a change to
+// the public Storage trait or public API.
+priv trait StorageMut {
+    fn with_view_mut(mut s: Self, f: |mut [u8]| -> ());
+}
+
+impl StorageMut for std.bytes.Bytes {
+    fn with_view_mut(mut s: std.bytes.Bytes, f: |mut [u8]| -> ()) {
+        let n: u64 = std.bytes.Bytes.len(s)
+        let view: [u8] = std.bytes.Bytes.slice_mut(mut s, 0u64, n)
+        f(mut view)
+    }
+}
+
+priv fn storage_mut_fill<S: StorageMut>(mut s: S) {
+    StorageMut.with_view_mut(mut s, |mut v| -> () {
+        v[1u64] = 0x7Fu8
+        v[3u64] = 0xA5u8
+    });
+}
+
+priv fn exercise_allocator<A: Allocator + ?Discard>(mut a: A) -> u64 fails { Error } {
+    let blk: Block = Allocator.alloc(mut a, 16u64, 8u64)?
+    Allocator.with_bytes_mut(mut a, blk, |mut view| -> () {
+        view[0u64] = 1u8
+        view[15u64] = 2u8
+    });
+    let data: [u8] = Allocator.bytes(a, blk)
+    let first: u8 = data[0u64]
+    let last: u8 = data[15u64]
+    assert data.len() == 16u64 && first == 1u8 && last == 2u8
+    let zero: Block = Allocator.alloc(mut a, 0u64, 16u64)?
+    assert Block.is_empty(zero)
+    first.to_u64() + last.to_u64()
+}
+
+priv fn assert_alloc_error(mut b: FixedBump, bytes: u64, align: u64, want: Error) {
+    let got: Option<Error> = try {
+        let _ = FixedBump.alloc(mut b, bytes, align)?
+        Option<Error>.None
+    } catch {
+        e => Option<Error>.Some(e)
+    }
+    match got {
+        .Some(e) => assert e == want,
+        .None => assert false,
+    }
+}
+
+test "exact-fit succeeds and one byte over is Exhausted" {
+    let b = FixedBump.with_capacity(16u64)
+    let full = FixedBump.alloc(mut b, 16u64, 16u64)?
+    assert Block.len(full) == 16u64 && !Block.is_empty(full)
+    assert FixedBump.used(b) == 16u64
+    assert FixedBump.capacity(b) == 16u64
+    assert FixedBump.remaining(b) == 0u64
+    assert_alloc_error(mut b, 1u64, 1u64, Error.Exhausted)
+    assert FixedBump.used(b) == 16u64 && FixedBump.remaining(b) == 0u64
+
+    let z = FixedBump.with_capacity(0u64)
+    assert FixedBump.used(z) == 0u64 && FixedBump.capacity(z) == 0u64 && FixedBump.remaining(z) == 0u64
+    assert_alloc_error(mut z, 1u64, 1u64, Error.Exhausted)
+}
+
+test "alignment sweep up to 16 and rejection above 16" {
+    let b = FixedBump.with_capacity(1024u64)
+    let aligns: [u64; 5] = [1u64, 2u64, 4u64, 8u64, 16u64]
+    let expected: [u64; 5] = [1u64, 3u64, 5u64, 9u64, 17u64]
+    for i in 0..5u64 {
+        let blk = FixedBump.alloc(mut b, 1u64, aligns[i])?
+        assert Block.len(blk) == 1u64 && !Block.is_empty(blk)
+        assert FixedBump.used(b) == expected[i]
+    }
+    let before = FixedBump.used(b)
+    assert_alloc_error(mut b, 1u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 1u64, 64u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 0u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut b, 1u64, 1u64 << 63u64, Error.UnsupportedAlignment)
+    assert FixedBump.used(b) == before
+}
+
+test "zero and non-power-of-two alignments are InvalidAlignment before other checks" {
+    let b = FixedBump.with_capacity(8u64)
+    let full = FixedBump.alloc(mut b, 8u64, 1u64)?
+    assert Block.len(full) == 8u64
+    assert FixedBump.remaining(b) == 0u64
+    let bad: [u64; 13] = [
+        0u64, 3u64, 5u64, 6u64, 7u64, 9u64, 10u64, 12u64, 15u64, 17u64, 18u64, 24u64,
+        std.u64.MAX,
+    ]
+    for i in 0..bad.len() {
+        assert_alloc_error(mut b, 0u64, bad[i], Error.InvalidAlignment)
+        assert_alloc_error(mut b, 1u64, bad[i], Error.InvalidAlignment)
+    }
+    assert FixedBump.used(b) == 8u64 && FixedBump.remaining(b) == 0u64
+
+    let empty = FixedBump.with_capacity(0u64)
+    assert_alloc_error(mut empty, 0u64, 0u64, Error.InvalidAlignment)
+    assert_alloc_error(mut empty, 0u64, 3u64, Error.InvalidAlignment)
+}
+
+test "zero-size requests validate alignment then succeed without consuming capacity" {
+    let z = FixedBump.with_capacity(0u64)
+    let aligns: [u64; 5] = [1u64, 2u64, 4u64, 8u64, 16u64]
+    for i in 0..5u64 {
+        let blk = FixedBump.alloc(mut z, 0u64, aligns[i])?
+        assert Block.is_empty(blk) && Block.len(blk) == 0u64
+        assert FixedBump.used(z) == 0u64 && FixedBump.remaining(z) == 0u64
+        assert FixedBump.bytes(z, blk).len() == 0u64
+        FixedBump.with_bytes_mut<(), CallbackErr>(mut z, blk, |mut v| -> () { assert v.len() == 0u64 })
+    }
+    assert_alloc_error(mut z, 0u64, 0u64, Error.InvalidAlignment)
+    assert_alloc_error(mut z, 0u64, 3u64, Error.InvalidAlignment)
+    assert_alloc_error(mut z, 0u64, 32u64, Error.UnsupportedAlignment)
+    assert_alloc_error(mut z, 1u64, 1u64, Error.Exhausted)
+
+    let b = FixedBump.with_capacity(32u64)
+    let one = FixedBump.alloc(mut b, 1u64, 1u64)?
+    assert Block.len(one) == 1u64 && FixedBump.used(b) == 1u64
+    let empty = FixedBump.alloc(mut b, 0u64, 16u64)?
+    assert Block.is_empty(empty)
+    assert FixedBump.used(b) == 1u64 && FixedBump.remaining(b) == 31u64
+    assert FixedBump.bytes(b, empty).len() == 0u64
+    let next = FixedBump.alloc(mut b, 1u64, 16u64)?
+    assert Block.len(next) == 1u64 && FixedBump.used(b) == 17u64
+
+    let full = FixedBump.with_capacity(8u64)
+    let f = FixedBump.alloc(mut full, 8u64, 8u64)?
+    assert FixedBump.used(full) == 8u64 && FixedBump.remaining(full) == 0u64
+    let e = FixedBump.alloc(mut full, 0u64, 16u64)?
+    assert Block.is_empty(e)
+    assert FixedBump.used(full) == 8u64 && FixedBump.remaining(full) == 0u64
+    assert FixedBump.bytes(full, e).len() == 0u64
+    assert Block.len(f) == 8u64
+    assert_alloc_error(mut full, 1u64, 1u64, Error.Exhausted)
+}
+
+test "padding accounting and exact block lengths" {
+    let b = FixedBump.with_capacity(64u64)
+    let a = FixedBump.alloc(mut b, 3u64, 1u64)?
+    let c = FixedBump.alloc(mut b, 2u64, 8u64)?
+    let d = FixedBump.alloc(mut b, 1u64, 4u64)?
+    let e = FixedBump.alloc(mut b, 1u64, 16u64)?
+    assert Block.len(a) == 3u64 && Block.len(c) == 2u64
+    assert Block.len(d) == 1u64 && Block.len(e) == 1u64
+    assert FixedBump.used(b) == 17u64 && FixedBump.remaining(b) == 47u64
+
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, a, |mut v| -> () {
+        assert v.len() == 3u64
+        v[0u64] = 1u8
+        v[2u64] = 11u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, c, |mut v| -> () {
+        assert v.len() == 2u64
+        v[0u64] = 2u8
+        v[1u64] = 22u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, d, |mut v| -> () {
+        assert v.len() == 1u64
+        v[0u64] = 3u8
+    })
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, e, |mut v| -> () {
+        assert v.len() == 1u64
+        v[0u64] = 4u8
+    })
+
+    let av = FixedBump.bytes(b, a)
+    assert av.len() == 3u64 && av[0u64] == 1u8 && av[2u64] == 11u8
+    let cv = FixedBump.bytes(b, c)
+    assert cv.len() == 2u64 && cv[0u64] == 2u8 && cv[1u64] == 22u8
+    let dv = FixedBump.bytes(b, d)
+    assert dv.len() == 1u64 && dv[0u64] == 3u8
+    let ev = FixedBump.bytes(b, e)
+    assert ev.len() == 1u64 && ev[0u64] == 4u8
+}
+
+test "reset rewinds, retains capacity and contents, and blocks stale past live extent" {
+    let b = FixedBump.with_capacity(24u64)
+    let one = FixedBump.alloc(mut b, 8u64, 8u64)?
+    let two = FixedBump.alloc(mut b, 8u64, 8u64)?
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, one, |mut v| -> () { v[0u64] = 0x42u8 })
+    assert Block.len(two) == 8u64
+    assert FixedBump.used(b) == 16u64 && FixedBump.remaining(b) == 8u64
+    FixedBump.reset(mut b)
+    assert FixedBump.used(b) == 0u64
+    assert FixedBump.capacity(b) == 24u64
+    assert FixedBump.remaining(b) == 24u64
+
+    let again = FixedBump.alloc(mut b, 16u64, 8u64)?
+    assert Block.len(again) == 16u64
+    assert FixedBump.bytes(b, again)[0u64] == 0x42u8
+    assert FixedBump.used(b) == 16u64 && FixedBump.remaining(b) == 8u64
+    let fill = FixedBump.alloc(mut b, 8u64, 8u64)?
+    assert Block.len(fill) == 8u64
+    assert FixedBump.used(b) == 24u64 && FixedBump.remaining(b) == 0u64
+    assert_alloc_error(mut b, 1u64, 1u64, Error.Exhausted)
+}
+
+test "from_bytes adopts length as capacity and preserves contents" {
+    let src = std.bytes.Bytes.zeroed(20u64)
+    let raw = src.slice_mut(0u64, 20u64)
+    raw[3u64] = 0xABu8
+    raw[19u64] = 0xCDu8
+    let b = FixedBump.from_bytes(move src)
+    assert FixedBump.capacity(b) == 20u64
+    assert FixedBump.used(b) == 0u64 && FixedBump.remaining(b) == 20u64
+    let blk = FixedBump.alloc(mut b, 20u64, 1u64)?
+    let data = FixedBump.bytes(b, blk)
+    assert data.len() == 20u64
+    assert data[3u64] == 0xABu8 && data[19u64] == 0xCDu8
+    assert FixedBump.used(b) == 20u64 && FixedBump.remaining(b) == 0u64
+
+    let aligned_src = std.bytes.Bytes.zeroed(32u64)
+    let b2 = FixedBump.from_bytes(move aligned_src)
+    let p = FixedBump.alloc(mut b2, 8u64, 16u64)?
+    assert Block.len(p) == 8u64 && FixedBump.used(b2) == 8u64
+    let full = FixedBump.alloc(mut b2, 8u64, 16u64)?
+    assert Block.len(full) == 8u64 && FixedBump.used(b2) == 24u64
+    assert_alloc_error(mut b2, 1u64, 32u64, Error.UnsupportedAlignment)
+}
+
+test "metrics track capacity, used and remaining" {
+    let b = FixedBump.with_capacity(100u64)
+    assert FixedBump.capacity(b) == 100u64
+    assert FixedBump.used(b) == 0u64 && FixedBump.remaining(b) == 100u64
+    let one = FixedBump.alloc(mut b, 17u64, 1u64)?
+    assert Block.len(one) == 17u64
+    assert FixedBump.used(b) == 17u64 && FixedBump.remaining(b) == 83u64
+    let two = FixedBump.alloc(mut b, 1u64, 8u64)?
+    assert Block.len(two) == 1u64
+    assert FixedBump.used(b) == 25u64 && FixedBump.remaining(b) == 75u64
+    assert FixedBump.used(b) + FixedBump.remaining(b) == FixedBump.capacity(b)
+    FixedBump.reset(mut b)
+    assert FixedBump.used(b) == 0u64 && FixedBump.remaining(b) == 100u64
+    assert FixedBump.capacity(b) == 100u64
+}
+
+test "state unchanged on every failure" {
+    let b = FixedBump.with_capacity(16u64)
+    let first = FixedBump.alloc(mut b, 5u64, 1u64)?
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, first, |mut v| -> () {
+        v[0u64] = 0x5Au8
+        v[4u64] = 0xA5u8
+    })
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, 1u64, 0u64, Error.InvalidAlignment)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, 0u64, 3u64, Error.InvalidAlignment)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, 0u64, 32u64, Error.UnsupportedAlignment)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, 12u64, 1u64, Error.Exhausted)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, 1u64, 16u64, Error.Exhausted)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    assert_alloc_error(mut b, std.u64.MAX, 16u64, Error.Exhausted)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 11u64
+    let data = FixedBump.bytes(b, first)
+    assert data.len() == 5u64 && data[0u64] == 0x5Au8 && data[4u64] == 0xA5u8
+}
+
+test "callback error propagates and allocator state is unchanged" {
+    let b = FixedBump.with_capacity(32u64)
+    let keep = FixedBump.alloc(mut b, 8u64, 8u64)?
+    let target = FixedBump.alloc(mut b, 8u64, 8u64)?
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, keep, |mut v| -> () { v[0u64] = 0x11u8 })
+    let used_before = FixedBump.used(b)
+    let remaining_before = FixedBump.remaining(b)
+    let failed = try {
+        let _ = FixedBump.with_bytes_mut<u64, CallbackErr>(mut b, target, |mut v| -> u64 {
+            v[0u64] = 0x22u8
+            if v.len() == 8u64 { fail CallbackErr { tag: 7u64 } }
+            0u64
+        })?;
+        false
+    } catch {
+        CallbackErr { tag } => tag == 7u64,
+    }
+    assert failed
+    assert FixedBump.used(b) == used_before && FixedBump.remaining(b) == remaining_before
+    let kept = FixedBump.bytes(b, keep)
+    assert kept.len() == 8u64 && kept[0u64] == 0x11u8
+    let touched = FixedBump.bytes(b, target)
+    assert touched.len() == 8u64 && touched[0u64] == 0x22u8
+}
+
+test "Storage trait exposes length, base alignment, and whole-buffer views" {
+    let bytes = std.bytes.Bytes.zeroed(4u64)
+    assert Storage.len(bytes) == 4u64
+    assert Storage.base_align(bytes) == 16u64
+    let read = Storage.view_of(bytes)
+    assert read.len() == 4u64 && read[1u64] == 0u8
+    let concrete = bytes.slice_mut(0u64, 4u64)
+    concrete[1u64] = 0x7Fu8
+    let again = Storage.view_of(bytes)
+    assert again.len() == 4u64 && again[1u64] == 0x7Fu8
+    let mutable = Storage.view_of_mut(mut bytes)
+    assert mutable.len() == 4u64 && mutable[1u64] == 0x7Fu8
+}
+
+test "generic helper and direct calls exercise Allocator" {
+    let b = FixedBump.with_capacity(64u64)
+    let sum = exercise_allocator(mut b)?
+    assert sum == 3u64
+    assert FixedBump.used(b) == 16u64
+    let blk = Allocator.alloc(mut b, 4u64, 4u64)?
+    assert Block.len(blk) == 4u64
+    Allocator.with_bytes_mut(mut b, blk, |mut v| -> () { v[0u64] = 9u8 })
+    let data = Allocator.bytes(b, blk)
+    assert data.len() == 4u64 && data[0u64] == 9u8
+    assert FixedBump.used(b) == 20u64
+}
+
+test "stale and out-of-live-range block access traps" {
+    let b = FixedBump.with_capacity(64u64)
+    let low = FixedBump.alloc(mut b, 16u64, 1u64)?
+    let high = FixedBump.alloc(mut b, 8u64, 8u64)?
+    assert Block.len(low) == 16u64 && Block.len(high) == 8u64
+    FixedBump.reset(mut b)
+    let fresh = FixedBump.alloc(mut b, 4u64, 1u64)?
+    assert Block.len(fresh) == 4u64
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = FixedBump.bytes(b, low)
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = FixedBump.bytes(b, high)
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            let _ = Allocator.bytes(b, low)
+        })
+        std.test.expect_trap_msg("bounds_check", || -> () {
+            FixedBump.with_bytes_mut<(), CallbackErr>(mut b, low, |mut v| -> () { v[0u64] = 1u8 })
+        })
+    }
+    assert FixedBump.used(b) == 4u64
+    assert FixedBump.bytes(b, fresh).len() == 4u64
+}
+
+priv fn run_linear_probe(move a: LinearAlloc) -> u64 fails { Error } {
+    defer LinearAlloc.release(move a)
+    exercise_allocator(mut a)?
+}
+
+test "linear Allocator probe uses generic helper with ?Discard" {
+    let lin = LinearAlloc.new()
+    defer LinearAlloc.release(move lin)
+    let sum: u64 = exercise_allocator(mut lin)?
+    assert sum == 3u64
+    assert LinearAlloc.used(lin) == 16u64
+}
+
+test "StorageMut callback probe mutates Bytes through generic consumer" {
+    let bytes = std.bytes.Bytes.zeroed(4u64)
+    storage_mut_fill(mut bytes)
+    let view = Storage.view_of(bytes)
+    assert view.len() == 4u64 && view[0u64] == 0u8 && view[1u64] == 0x7Fu8
+    assert view[2u64] == 0u8 && view[3u64] == 0xA5u8
+}
+
+test "padding-only overflow past capacity is Exhausted unchanged" {
+    let b = FixedBump.with_capacity(12u64)
+    let one = FixedBump.alloc(mut b, 5u64, 1u64)?
+    FixedBump.with_bytes_mut<(), CallbackErr>(mut b, one, |mut v| -> () { v[0u64] = 0x55u8 })
+    assert Block.len(one) == 5u64 && FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 7u64
+    assert_alloc_error(mut b, 1u64, 16u64, Error.Exhausted)
+    assert FixedBump.used(b) == 5u64 && FixedBump.remaining(b) == 7u64
+    let data = FixedBump.bytes(b, one)
+    assert data.len() == 5u64 && data[0u64] == 0x55u8
+}
+
+test "Allocator trait and generic helper propagate Exhausted unchanged" {
+    let b = FixedBump.with_capacity(8u64)
+    let full = Allocator.alloc(mut b, 8u64, 8u64)?
+    assert Block.len(full) == 8u64
+    assert FixedBump.used(b) == 8u64 && FixedBump.remaining(b) == 0u64
+    let direct: Error = try {
+        let _ = Allocator.alloc(mut b, 1u64, 1u64)?;
+        Error.TooLarge
+    } catch {
+        e => e,
+    }
+    assert direct == Error.Exhausted
+    assert FixedBump.used(b) == 8u64 && FixedBump.remaining(b) == 0u64
+
+    let tiny = FixedBump.with_capacity(8u64)
+    let helper: Error = try {
+        let _ = exercise_allocator(mut tiny)?;
+        Error.TooLarge
+    } catch {
+        e => e,
+    }
+    assert helper == Error.Exhausted
+    assert FixedBump.used(tiny) == 0u64 && FixedBump.remaining(tiny) == 8u64
+}
+
+test "non-unit callback result forwards through with_bytes_mut" {
+    let b = FixedBump.with_capacity(16u64)
+    let blk = FixedBump.alloc(mut b, 8u64, 8u64)?
+    let result: u64 = FixedBump.with_bytes_mut<u64, CallbackErr>(mut b, blk, |mut v| -> u64 {
+        v[0u64] = 0x33u8
+        v[7u64] = 0x44u8
+        42u64
+    })
+    assert result == 42u64
+    assert FixedBump.used(b) == 8u64 && FixedBump.remaining(b) == 8u64
+    let data = FixedBump.bytes(b, blk)
+    assert data.len() == 8u64 && data[0u64] == 0x33u8 && data[7u64] == 0x44u8
+}
+
+test "linear ? propagates Exhausted through defer release" {
+    let lin = LinearAlloc.with_capacity(8u64)
+    let got: Error = try {
+        let _ = run_linear_probe(move lin)?;
+        Error.TooLarge
+    } catch {
+        e => e,
+    }
+    assert got == Error.Exhausted
+}
