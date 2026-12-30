@@ -7,20 +7,23 @@ This file is the complete prompt: start here and proceed in the phases below.
 
 Design is agreed for v0.1–v0.3 in `DESIGN.md` (authoritative; do **not** edit it
 without the user's explicit approval). Two self-contained reference spikes are
-complete in `spikes/reference-a/` and `spikes/reference-b/`, validated on Blood
-**0.0.22** with fresh five-angle review rounds:
+complete in `spikes/reference-a/` and `spikes/reference-b/`, originally
+validated on Blood **0.0.22** in fresh five-angle review rounds and revalidated
+on the current Blood **0.0.28** pin (`blood 0.0.28 (#43475fb3, store vintage
+#b6a0044a)`):
 
 - `spikes/reference-a/` — Step 1: API/syntax probe + `FixedBump` (`Error`,
-  `Block`, `Storage`, `Allocator`). Last result: `blood check` ok, `blood test`
-  15/15 passed.
+  `Block`, `Storage`, `Allocator`). Current result: `blood check` ok,
+  `blood test` 19/19 passed.
 - `spikes/reference-b/` — Step 2: full raw v0.1–v0.3 design (`Backing`,
   linear `GrowableArena<B,S>`, sealed `Scratchable` / `Mark`, `Scratch<A>` over
-  fixed/growable/nested, model oracle, 13 benchmarks). Last result:
+  fixed/growable/nested, model oracle, 13 benchmarks). Current result:
   `blood check` ok, `blood test` 31/31 passed, `blood bench` 13/13 ran.
 
-The final library has **not** been implemented. The repository toolchain has
-since moved to Blood **0.0.25** (`blood 0.0.25`, store vintage `#e480e909`); all
-recorded results/diagnostics below are from 0.0.22.
+The final library has **not** been implemented. The 0.0.28 ownership-rule fix
+is already applied in `reference-b` (see the `std.Storable` finding below).
+Original syntax findings/probes were recorded on 0.0.22 and still compile/pass
+on 0.0.28.
 
 ## Files to read first
 
@@ -35,22 +38,24 @@ recorded results/diagnostics below are from 0.0.22.
 Use the repository Blood toolchain (`nix develop --command blood ...`). Keep
 changes in this repo; do not modify `~/Projects/tyxt` or Blood upstream.
 
-## Phase 1 — Revalidate on Blood 0.0.25 (do this first)
+## Phase 1 — Toolchain sanity check (Blood 0.0.28 already revalidated)
 
-From each spike directory run:
+Both spikes were revalidated on Blood 0.0.28 using `env BLOOD_TOOLCHAIN=local`.
+If the pin changes again or the toolchain fails to run, first run from each
+spike directory:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 nix develop --command blood check
-BLOOD_NO_VERDICT_CACHE=1 nix develop --command blood test
+BLOOD_NO_VERDICT_CACHE=1 nix develop --command env BLOOD_TOOLCHAIN=local blood check
+BLOOD_NO_VERDICT_CACHE=1 nix develop --command env BLOOD_TOOLCHAIN=local blood test
 # reference-b only:
-nix develop --command blood bench
+nix develop --command env BLOOD_TOOLCHAIN=local blood bench
 ```
 
-If diagnostics, compile limitations, probe results, or behavior changed under
-0.0.25, record exact new diagnostics/behavior in the relevant spike `README.md`
-(and update this file's status/counts if needed) and report them to the user.
-Do not guess or silently weaken `DESIGN.md`; document any Blood blocker and the
-smallest workaround. If the toolchain fails to run, report the exact blocker.
+If diagnostics, compile limitations, probe results, or behavior change, record
+exact new diagnostics/behavior in the relevant spike `README.md` (and update
+this file's status/counts if needed) and report them to the user. Do not guess
+or silently weaken `DESIGN.md`; document any Blood blocker and the smallest
+workaround. If the toolchain fails to run, report the exact blocker.
 
 ## Phase 2 — Get the open design decisions before final implementation
 
@@ -95,7 +100,8 @@ Do not edit `DESIGN.md` unless the user explicitly approves doc changes.
 
 ## Phase 3 — Implement the final library
 
-After decisions and a successful 0.0.25 revalidation:
+After the user's decisions are recorded (the toolchain is already revalidated
+on 0.0.28):
 
 - Build the final Ballocator package/tests/benchmarks from `DESIGN.md` and the
   validated spike code, following the user's engineering principles in
@@ -108,7 +114,7 @@ After decisions and a successful 0.0.25 revalidation:
   generic `?Discard` bounds.
 - Use Blood features appropriately (ownership/views/origins, linear guards,
   `fails`/`?`, `requires`, sealed trait) and document any remaining Blood
-  0.0.25 limitation/workaround with exact diagnostics. Flag deviations from
+  0.0.28 limitation/workaround with exact diagnostics. Flag deviations from
   `DESIGN.md` rather than silently weakening them.
 - Tests must cover the Step 1/Step 2 edge cases already pinned in the spikes
   (provider failures/violations, growth sequence/oversized requests, alignment,
@@ -123,10 +129,10 @@ After decisions and a successful 0.0.25 revalidation:
   actionable findings in the same round. Consolidate/de-duplicate findings and
   resolve real ones with the implementor.
 - Do not commit unless the user asks. Report final paths, exact build/test/bench
-  commands and pass counts, any Blood 0.0.25 findings/deviations, review
+  commands and pass counts, any Blood 0.0.28 findings/deviations, review
   outcomes, benchmark numbers, and any remaining decisions/risks.
 
-## Consolidated Blood 0.0.22 findings (revalidate on 0.0.25)
+## Consolidated Blood findings (originally 0.0.22; revalidated on 0.0.28)
 
 - Trait results are read-only views: `Storage.view_of_mut(mut s) -> [u8]`
   compiles but writes fail `cannot_mutate_immutable_borrow`; callback
@@ -163,6 +169,19 @@ After decisions and a successful 0.0.25 revalidation:
   provider for scratch-over-growable.
 - `std.bytes.Bytes` lacks an uninitialized length/capacity constructor in
   0.0.22; `with_capacity` uses `Bytes.zeroed`.
+- **Blood 0.0.28 ownership rule (fixed in `reference-b`):** moving a generic
+  `S` into `provider.dealloc(move storage)` while mutating the provider fails
+  `cannot_mutate_immutable_borrow` unless `S: std.Storable` proves it owns all
+  its data (no views/slices). `GrowableArena` constructors, `alloc`, `reset`,
+  `free`, and its `Allocator`/`Scratchable` impl headers now require
+  `S: Storage + std.Storable`; non-deallocation methods and `reference-a` stay
+  narrower. This is semantically right for provider-owned segments but rules
+  out borrowed-view storage in `GrowableArena`.
+- **Adopted 0.0.28 buffer improvement:** `temp_copy_from` uses
+  `std.bytes.Bytes.with_capacity(n)` + `write_spare(n, |mut w| w.push_bytes(src))`
+  instead of `Bytes.zeroed(n)` + copy, removing the temp zero-fill pass from
+  inherent growable/scratch `with_bytes_mut<R,E>` (16KiB benchmarks improved
+  ~600 ns -> ~455–468 ns).
 
 ## Review fixes already applied in the spikes
 
@@ -182,18 +201,19 @@ cost/benchmark/probe/claim corrections; external `ScratchSeal` probe; origin/
 escape probes with exact diagnostics; constructor generic order aligned to
 `<B,S>`.
 
-## Benchmark snapshot (Blood 0.0.22, arm64 macOS, `blood bench` -O3)
+## Benchmark snapshot (Blood 0.0.28, arm64 macOS, `blood bench` -O3)
 
 Representative run (varies slightly; exact recorded table is in
 `spikes/reference-b/README.md`):
 
 - Growable steady-state alloc batch (1000×32B after preallocating 65,536B; no
-  growth/provider call/lookup in loop): ~2.5 ns/alloc fixed vs ~3.1 ns/alloc
-  growable (~0.6 ns/alloc metadata/alignment overhead).
+  growth/provider call/lookup in loop): ~2.7 ns/alloc fixed vs ~3.4 ns/alloc
+  growable (~0.7 ns/alloc metadata/alignment overhead).
 - Virtual-offset lookup (8 blocks across 5 segments, 256 reads/iter including
-  loop/index overhead): ~5 ns/lookup; not compared with intrusive metadata.
+  loop/index overhead): ~5.1 ns/lookup; not compared with intrusive metadata.
 - Inherent generic `with_bytes_mut<R,E>` (temporary copies for growable/
-  scratch): 256B fixed ~2 ns, growable ~38 ns, scratch ~40 ns; 16384B fixed
-  ~2 ns, growable ~592–596 ns, scratch ~595–600 ns.
-- `Allocator.with_bytes_mut` trait unit callback (in-place): ~4.5 ns at both
-  256B and 16384B for growable and scratch.
+  scratch, now using `Bytes.with_capacity` + `write_spare`/`SpareWriter` with
+  no zero-fill pass): 256B fixed ~3 ns, growable ~37 ns, scratch ~40 ns;
+  16384B fixed ~3 ns, growable ~455 ns, scratch ~468 ns.
+- `Allocator.with_bytes_mut` trait unit callback (in-place): ~4.5–4.8 ns at
+  both 256B and 16384B for growable and scratch.

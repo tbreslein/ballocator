@@ -1,9 +1,10 @@
 # Reference spike B — full v0.1–v0.3 raw design
 
-Self-contained Blood 0.0.22 package for Step 2. Implements `FixedBump`,
-`GrowableArena<B, S>`, `Scratch<A>`, `Backing<S>`, sealed `Scratchable`, and
-the `Allocator` trait over the raw `Block` design in `DESIGN.md`. No files
-outside `spikes/reference-b/` were modified; `DESIGN.md` is unchanged.
+Self-contained Blood package for Step 2 (originally validated on Blood 0.0.22;
+revalidated on Blood 0.0.28). Implements `FixedBump`, `GrowableArena<B, S>`,
+`Scratch<A>`, `Backing<S>`, sealed `Scratchable`, and the `Allocator` trait
+over the raw `Block` design in `DESIGN.md`. No files outside
+`spikes/reference-b/` were modified; `DESIGN.md` is unchanged.
 
 ## Files
 
@@ -42,12 +43,24 @@ Run from `spikes/reference-b` on macOS arm64, Blood
 `0.0.22 (#609f4152, store vintage #97d9c993)`:
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 nix develop --command blood check
-BLOOD_NO_VERDICT_CACHE=1 nix develop --command blood test
-BLOOD_NO_VERDICT_CACHE=1 nix develop --command blood bench
+BLOOD_NO_VERDICT_CACHE=1 nix develop --command env BLOOD_TOOLCHAIN=local blood check
+BLOOD_NO_VERDICT_CACHE=1 nix develop --command env BLOOD_TOOLCHAIN=local blood test
+nix develop --command env BLOOD_TOOLCHAIN=local blood bench
 ```
 
-Final results:
+Blood 0.0.28 revalidation (`env BLOOD_TOOLCHAIN=local`, Blood 0.0.28
+`#43475fb3`, store vintage `#b6a0044a`): `blood check` ok, `blood test` 31/31
+passed, `blood bench` 13/13 ran. Semantics are unchanged; the ownership-rule
+bound fix is deviation 12 below. `temp_copy_from` now uses
+`Bytes.with_capacity(n)` + `write_spare`/`SpareWriter.push_bytes` instead of
+`Bytes.zeroed(n)` + copy, removing the zero-fill pass from inherent
+growable/scratch `with_bytes_mut<R,E>`. Representative 0.0.28 medians after
+that change: alloc batch ~2.7 ns/alloc fixed vs ~3.4 ns/alloc growable; lookup
+~5.1 ns/lookup; inherent `with_bytes_mut` ~3/37/40 ns at 256B and
+~3/455/468 ns at 16384B for fixed/growable/scratch; trait unit
+`with_bytes_mut` ~4.5–4.8 ns.
+
+Original Blood 0.0.22 results:
 
 - `blood check`: `ok: check`
 - `blood test`: `ok listed=0 picked=31 executed=31 passed=31 failed=0
@@ -477,10 +490,11 @@ Benchmark method:
    These match the intended compile-time scoped access/lifetime guarantees.
 9. **`Vec` metadata and host OOM.** Segment metadata uses `Vec<SegmentEntry<S>>`
    (host-heap metadata growth traps on host OOM; `Vec` has no fallible growth
-   API). `SegmentEntry` is private. `with_bytes_mut` temporary copies also use
-   `std.bytes.Bytes` (host OOM traps). Provider `alloc`/`dealloc` themselves
-   are user-supplied; this spike uses `Bytes.zeroed` so test/bench allocation
-   zero-fills.
+   API). `SegmentEntry` is private. `with_bytes_mut` temporary copies use
+   `std.bytes.Bytes.with_capacity(n)` + `write_spare`/`SpareWriter.push_bytes`
+   (no zero-fill; host OOM still traps). Provider `alloc`/`dealloc` themselves
+   are user-supplied; this spike uses `Bytes.zeroed` for test/bench provider
+   allocation, so those provider segments still zero-fill.
 10. **`with_bytes_mut` copy/alloc/lookup cost.** The trait unit callback
     (`Allocator.with_bytes_mut`) now runs in-place:
     - `FixedBump`: direct mutable slice; 0 temp allocations, 0 full-block
@@ -500,24 +514,24 @@ Benchmark method:
     - `FixedBump.with_bytes_mut`: direct mutable slice; zero temp allocations,
       zero block copies/writes, bounds check once.
     - `GrowableArena.with_bytes_mut`: 1 temporary `Bytes` allocation
-      (`Bytes.zeroed(n)` zero-fills it), 1 `locate_block` lookup, and 3
-      full-block writes: zero-fill of the temp, copy-in storage -> temp, and
-      copy-out temp -> storage (callback edits are extra). The callback runs
-      on the temp; write-back uses `defer` + `Storage.with_view_mut` directly
-      (not the parent `Allocator` trait path).
-    - `Scratch<FixedBump>.with_bytes_mut`: 1 temporary `Bytes` allocation,
-      no segment lookup (bounds checks only), and 3 full-block writes:
-      zero-fill, copy-in storage -> temp, copy-out temp -> storage via the
-      parent `FixedBump` `Allocator` trait callback in place.
+      (`Bytes.with_capacity(n)` + `write_spare`/`SpareWriter.push_bytes`, no
+      zero-fill), 1 `locate_block` lookup, and 2 full-block writes: copy-in
+      storage -> temp, and copy-out temp -> storage (callback edits are extra).
+      The callback runs on the temp; write-back uses `defer` +
+      `Storage.with_view_mut` directly (not the parent `Allocator` trait path).
+    - `Scratch<FixedBump>.with_bytes_mut`: 1 temporary `Bytes` allocation
+      (same no-zero-fill temp), no segment lookup (bounds checks only), and 2
+      full-block writes: copy-in storage -> temp, copy-out temp -> storage via
+      the parent `FixedBump` `Allocator` trait callback in place.
     - `Scratch<GrowableArena>.with_bytes_mut`: 1 temporary `Bytes`
       allocation (only the outer Scratch temp), 2 lookups (Scratch
       `Allocator.bytes` -> Growable `bytes`, then the in-place Growable trait
-      `with_bytes_mut` -> `locate_block`), and 3 full-block writes: 1 zero-fill
-      + 2 copies (copy-in storage -> temp, copy-out temp -> storage in place).
-      Nested `Scratch<...<GrowableArena>>` inherent calls use the same 1 temp,
-      3 full-block writes, and 2 lookups because Scratch write-back goes through
-      the in-place parent `Allocator` trait delegation. Inherent generic
-      callbacks run on the copy; trait unit callbacks run in place.
+      `with_bytes_mut` -> `locate_block`), and 2 full-block writes (copy-in
+      storage -> temp, copy-out temp -> storage in place). Nested
+      `Scratch<...<GrowableArena>>` inherent calls use the same 1 temp,
+      2 full-block writes, and 2 lookups because Scratch write-back goes
+      through the in-place parent `Allocator` trait delegation. Inherent
+      generic callbacks run on the copy; trait unit callbacks run in place.
 11. **Constructor/method generic order.** Blood 0.0.22 accepts
     `fn with_provider<B: Backing<S>, S: Storage>(...)` despite `S` referenced
     before its binder position; a minimal probe `fn AR.make<B: TT<S>, S>(...)`
@@ -525,6 +539,17 @@ Benchmark method:
     constructors, methods, and impl headers now use `<B, S>` matching
     `GrowableArena<B, S>`, and tests/bench call sites use `<B, S>` consistently.
     No compiler limitation was found here.
+12. **Blood 0.0.28 `std.Storable` bound for segment storage.** Moving generic
+    `S` into `provider.dealloc(move storage)` while mutating the provider now
+    fails `cannot_mutate_immutable_borrow` unless Blood can prove `S` owns all
+    its data: adding `S: std.Storable` fixes it. `std.Storable` means no
+    `view`, slice, closure, or unbounded type parameter; provider-owned segment
+    storage meets this by contract. `GrowableArena` constructors, `alloc`,
+    `reset`, `free`, and its `Allocator`/`Scratchable` impl headers require
+    `S: Storage + std.Storable`; non-deallocation methods and `reference-a`
+    remain narrower. Consequence: borrowed-view storage types cannot be used
+    as `GrowableArena` segments (consistent with provider-owned storage, but a
+    design note if borrowed segments are ever added).
 
 ## Open design questions for decision
 

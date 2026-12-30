@@ -1,7 +1,9 @@
 # Reference spike A — syntax/API probe and `FixedBump`
 
-Self-contained Ballocator Step 1 spike for Blood 0.0.22. It implements the
-low-risk v0.1 core and probes the planned trait signatures from `DESIGN.md`.
+Self-contained Ballocator Step 1 spike, originally validated on Blood 0.0.22
+and revalidated on Blood 0.0.28 (`blood check` ok, 19/19 tests). It implements
+the low-risk v0.1 core and probes the planned trait signatures from
+`DESIGN.md`.
 
 Files:
 
@@ -48,8 +50,8 @@ Run from the repository root:
 
 ```sh
 cd spikes/reference-a
-nix develop --command blood check
-nix develop --command blood test
+nix develop --command env BLOOD_TOOLCHAIN=local blood check
+nix develop --command env BLOOD_TOOLCHAIN=local blood test
 ```
 
 Final results on macOS arm64, Blood `0.0.22 (#609f4152, store vintage #97d9c993)`,

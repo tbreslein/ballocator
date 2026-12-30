@@ -210,11 +210,11 @@ pub struct GrowableArena<B, S> {
 
 const DEFAULT_PAGE: u64 = 4096u64;
 
-pub fn GrowableArena.with_provider<B: Backing<S>, S: Storage>(move provider: B) -> GrowableArena<B, S> {
+pub fn GrowableArena.with_provider<B: Backing<S>, S: Storage + std.Storable>(move provider: B) -> GrowableArena<B, S> {
     GrowableArena.with_provider_page<B, S>(move provider, DEFAULT_PAGE)
 }
 
-pub fn GrowableArena.with_provider_page<B: Backing<S>, S: Storage>(move provider: B, page_bytes: u64) -> GrowableArena<B, S> requires page_bytes > 0u64 {
+pub fn GrowableArena.with_provider_page<B: Backing<S>, S: Storage + std.Storable>(move provider: B, page_bytes: u64) -> GrowableArena<B, S> requires page_bytes > 0u64 {
     GrowableArena {
         provider: move provider,
         segments: Vec.new<SegmentEntry<S>>(),
@@ -257,9 +257,10 @@ priv fn locate_block<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>, block: B
 // Blood 0.0.22 trait ops cannot forward generic/fallible callback results.
 priv fn temp_copy_from(src: [u8]) -> std.bytes.Bytes {
     let n: u64 = src.len()
-    let tmp = std.bytes.Bytes.zeroed(n)
-    let dst: [u8] = tmp.slice_mut(0u64, n)
-    let _: u64 = std.slice.copy_bytes(mut dst, src)
+    let tmp = std.bytes.Bytes.with_capacity(n)
+    let _: u64 = tmp.write_spare(n, |mut w| -> () {
+        w.push_bytes(src)
+    })
     tmp
 }
 
@@ -270,7 +271,7 @@ priv fn growable_write_back<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S
     })
 }
 
-priv fn dealloc_segments_above<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>, keep: u64) {
+priv fn dealloc_segments_above<B: Backing<S>, S: Storage + std.Storable>(mut a: GrowableArena<B, S>, keep: u64) {
     while a.segments.len() > keep {
         match a.segments.try_pop() {
             .Some(entry) => {
@@ -282,7 +283,7 @@ priv fn dealloc_segments_above<B: Backing<S>, S: Storage>(mut a: GrowableArena<B
     }
 }
 
-pub fn GrowableArena.alloc<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>, bytes: u64, align: u64) -> Block fails { Error } {
+pub fn GrowableArena.alloc<B: Backing<S>, S: Storage + std.Storable>(mut a: GrowableArena<B, S>, bytes: u64, align: u64) -> Block fails { Error } {
     if !is_power_of_two(align) { fail Error.InvalidAlignment }
     if bytes == 0u64 { return Block { offset: 0u64, len: 0u64 } }
 
@@ -363,7 +364,7 @@ pub fn GrowableArena.with_bytes_mut<B: Backing<S>, S: Storage, R, E>(mut a: Grow
     f(mut view)?
 }
 
-pub fn GrowableArena.reset<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>) -> () {
+pub fn GrowableArena.reset<B: Backing<S>, S: Storage + std.Storable>(mut a: GrowableArena<B, S>) -> () {
     let count: u64 = a.segments.len()
     if count == 0u64 { return }
     let newest: SegmentEntry<S> = match a.segments.try_pop() {
@@ -377,7 +378,7 @@ pub fn GrowableArena.reset<B: Backing<S>, S: Storage>(mut a: GrowableArena<B, S>
     a.segments.push(move retained)
 }
 
-pub fn GrowableArena.free<B: Backing<S>, S: Storage>(move a: GrowableArena<B, S>) -> () {
+pub fn GrowableArena.free<B: Backing<S>, S: Storage + std.Storable>(move a: GrowableArena<B, S>) -> () {
     dealloc_segments_above<B, S>(mut a, 0u64)
     let GrowableArena { provider: _, segments: _, page_bytes: _, guard: guard } = move a
     Guard.release(move guard)
@@ -403,7 +404,7 @@ pub fn GrowableArena.used<B: Backing<S>, S: Storage>(a: GrowableArena<B, S>) -> 
     total
 }
 
-impl<B: Backing<S>, S: Storage> Allocator for GrowableArena<B, S> {
+impl<B: Backing<S>, S: Storage + std.Storable> Allocator for GrowableArena<B, S> {
     fn alloc(mut a: GrowableArena<B, S>, bytes: u64, align: u64) -> Block fails { Error } {
         GrowableArena.alloc<B, S>(mut a, bytes, align)?
     }
@@ -425,7 +426,7 @@ impl<B: Backing<S>, S: Storage> Allocator for GrowableArena<B, S> {
     }
 }
 
-impl<B: Backing<S>, S: Storage> Scratchable for GrowableArena<B, S> {
+impl<B: Backing<S>, S: Storage + std.Storable> Scratchable for GrowableArena<B, S> {
     fn scratch_mark(a: GrowableArena<B, S>) -> Mark {
         let count: u64 = a.segments.len()
         let used: u64 = if count == 0u64 { 0u64 } else { a.segments[count - 1u64].used }

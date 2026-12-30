@@ -5,9 +5,8 @@ A bump allocator library for Blood.
 ## Status
 
 Design is complete for v0.1–v0.3. Reference implementations are complete under
-`spikes/` (validated on Blood 0.0.22; the repo toolchain is now Blood 0.0.25, so
-revalidate before final implementation). The final library implementation is
-pending user decisions on the open design questions.
+`spikes/` and validated on Blood 0.0.28 (the repo toolchain pin). The final
+library implementation is pending user decisions on the open design questions.
 
 - [`DESIGN.md`](DESIGN.md) — agreed API/design decisions and remaining questions
 - [`BLOOD_SHORTCOMINGS.md`](BLOOD_SHORTCOMINGS.md) — Blood 0.0.22 gaps and upstream issue/PR status
